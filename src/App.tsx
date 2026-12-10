@@ -240,9 +240,11 @@ export function App() {
           {/* Brand & Live Silicon Indicator */}
           <div className="flex items-center gap-3 min-w-0">
             <div className="flex items-center gap-2 shrink-0">
-              <div className="w-7 h-7 rounded-[4px] bg-[var(--accent)] text-white flex items-center justify-center font-mono-num font-bold text-[12px]">
-                R2
-              </div>
+              <img
+                src="/favicon.svg"
+                alt="RoCEv2 水线图标"
+                className="w-7 h-7 rounded-[5px] shrink-0"
+              />
               <div className="leading-tight">
                 <h1 className="text-[13.5px] font-semibold tracking-tight text-[var(--ink-primary)]">
                   RoCEv2 无损水线规划台
