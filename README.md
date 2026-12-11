@@ -29,14 +29,21 @@ npm test         # 运行物理计算与审计引擎单元测试
 npm run build    # TypeScript 检查 + 生产打包至 dist/
 ```
 
-## 部署到 Cloudflare Workers (Static Assets)
+## 自动部署到 Cloudflare Workers (CI/CD)
 
-项目根目录已配置标准 `wrangler.jsonc`（使用 Cloudflare 推荐的 Workers Static Assets 模式，SPA 自动回退）：
+仓库已内置 GitHub Actions 工作流（`.github/workflows/ci-deploy.yml`）：
+- **发起 PR（`pull_request` → `main`）**：自动执行 `npm test` 与 `npm run build` 校核，防止破坏主干。
+- **PR 合并或推送到 `main`**：测试和构建全部通过后自动执行 `wrangler deploy` 更新 `https://roce.xmtlz.dev`（也支持在 Actions 页面手动触发）。
 
-```bash
-# 方式 1：本地直接部署（首次需先 wrangler login）
-npm run cf:deploy
+### 开启自动部署（二选一）
 
-# 方式 2：推送至 GitHub，在 Cloudflare Dashboard -> Workers & Pages -> Create Worker
-# 连接仓库，构建命令填 `npm run build`，部署命令填 `npx wrangler deploy` 即可自动持续部署
-```
+1. **方式 A：GitHub Actions（推荐，已配好工作流）**
+   在 GitHub 仓库进入 **Settings → Secrets and variables → Actions → New repository secret**，添加以下 2 个 Secret：
+   - `CLOUDFLARE_API_TOKEN`：在 Cloudflare Dashboard → **My Profile → API Tokens** 创建令牌，使用模板 **Edit Cloudflare Workers**（若需自动管理自定义域名路由，确保包含目标 Zone 的 DNS / Workers Routes 写权限）。
+   - `CLOUDFLARE_ACCOUNT_ID`：你的 Cloudflare Account ID。
+2. **方式 B：Cloudflare Dashboard 原生 Workers Builds（免配 Token）**
+   在 Cloudflare Dashboard → **Workers & Pages → `easy-roce-dashboard` → Settings → Build** 关联本仓库，构建命令填 `npm test && npm run build`，部署命令填 `npx wrangler deploy`。
+3. **方式 C：本地手动部署**
+   ```bash
+   npm run cf:deploy
+   ```
