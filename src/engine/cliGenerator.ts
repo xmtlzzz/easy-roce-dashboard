@@ -1,5 +1,5 @@
 import { bytesToCells, formatKBInt } from './format';
-import { getDevicePreset, VENDOR_LABELS } from './presets';
+import { getDevicePreset, h3cR932xDynamicRatio, VENDOR_LABELS } from './presets';
 import { interfaceViews, resolveGroupPorts } from './ports';
 import type { CalculationResult, PlannerConfig, PortGroupResult, VendorId } from './types';
 
@@ -20,9 +20,9 @@ export interface GeneratedCliOutput {
 const references: Record<VendorId, [string, string, string, string]> = {
   huawei_ce: [
     'huawei-ce-roce-pfc.cfg',
-    'CloudEngine 参考配置',
+    'CloudEngine CE6863 官方配置示例',
     'https://www.hikunpeng.com/document/detail/en/boostsds/rdmanwaccel/docs/en/rdma_network_acceleration_feature_guide.md',
-    'display dcb\ndisplay dcb pfc-profile default\ndisplay drop-profile <模板名>\ndisplay diffserv domain roce_plan',
+    'display dcb\ndisplay dcb pfc buffer\ndisplay dcb pfc-profile default\ndisplay drop-profile <模板名>\ndisplay diffserv domain roce_plan',
   ],
   h3c: [
     'h3c-comware-roce.cfg',
@@ -58,7 +58,7 @@ const references: Record<VendorId, [string, string, string, string]> = {
     'arista-eos-roce.cfg',
     'EOS DCBX / QoS',
     'https://www.arista.com/en/um-eos/eos-dcbx-and-flow-control',
-    'show priority-flow-control\nshow qos maps\nshow qos interfaces <EthernetX>',
+    'show priority-flow-control status\nshow qos maps\nshow qos interfaces <EthernetX>',
   ],
 };
 
@@ -157,7 +157,7 @@ function huawei(c: PlannerConfig, r: CalculationResult, targets: Target[], notes
       for (const p of active) {
         const xoff =
           c.xoffMode === 'dynamic'
-            ? 'dynamic ' + pg.dialects.huaweiDynamicIndex
+            ? 'dynamic ' + pg.group.huaweiDynamicLevel
             : 'static ' + formatKBInt(pg.xoffTypicalBytes) + ' kbytes';
         lines.push(
           ` qos queue ${p} drr weight ${Math.floor((hasLossyZero ? 90 : 100) / active.length)}`,
@@ -172,7 +172,7 @@ function huawei(c: PlannerConfig, r: CalculationResult, targets: Target[], notes
     }
   }
   notes.push(
-    'CE6885L 示例及公开 CE 文档。请按目标 VRP 校准动态档位、ECN 字节单位、PHB→队列映射及每槽实际可用缓存。',
+    '华为动态档位采用目标接口组输入。上机前按型号与 VRP 版本核对缓冲命令单位、ECN 水线、PHB→队列映射和每槽实际可用缓存。',
   );
   return [...lines, 'commit'].join('\n');
 }
@@ -192,22 +192,10 @@ function comware(c: PlannerConfig, r: CalculationResult, targets: Target[], note
     'priority-flow-control deadlock precision high',
     ...priorities.map((p) => `priority-flow-control deadlock cos ${p} interval 10`),
   ];
-  // R932x uses percentages mapped to discrete alpha bands (H3C Lossless Network Best Practices, table 2).
-  const dynamicRatio = [0, 1, 3, 5, 11, 20, 33, 50, 66, 80][c.dynamicTh + 7];
-  const poolByItm = [0, 0];
-  if (
-    c.deviceId === 'h3c_s9825_64d' &&
-    r.silicon.mmuPipes === 2 &&
-    targets.every((t) => t.ports.every((p) => /^FourHundredGigE1\/0\/([1-9]|[1-5]\d|6[0-4])$/i.test(p)))
-  ) {
-    for (const t of targets)
-      for (const port of t.ports) {
-        const n = Number(port.split('/').pop());
-        poolByItm[n <= 32 ? 0 : 1] += t.priorities.length * t.result.headroom.totalHeadroomCells;
-      }
-    lines.push(
-      `priority-flow-control poolID 0 headroom ${Math.ceil(Math.max(...poolByItm) / r.budget.effectiveOversubscription)}`,
-    );
+  const dynamicRatio = h3cR932xDynamicRatio(c.dynamicTh);
+  const perItmHeadroom = r.budget.s9825HeadroomCellsPerItm;
+  if (perItmHeadroom !== undefined) {
+    lines.push(`priority-flow-control poolID 0 headroom ${perItmHeadroom}`);
   } else {
     notes.push('Headroom 池总量须按目标设备的 ITM 分布配置。');
   }
@@ -275,11 +263,12 @@ function rgos(c: PlannerConfig, r: CalculationResult, targets: Target[], notes: 
       );
       for (const p of active) {
         const q = p + 1; // B0606 default internal CoS 0..7 -> egress queue 1..8.
-        if (hdrm <= 500) lines.push(` mmu headroom-threshold pg ${p} set ${hdrm}`);
+        if (hdrm >= 1 && hdrm <= 500) lines.push(` mmu headroom-threshold pg ${p} set ${hdrm}`);
         lines.push(
           ` wrr-queue random-detect max-threshold cell ${q} ${bytesToCells(pg.ecnKmaxBytes, r.silicon.cellSizeBytes)}`,
           ` wrr-queue random-detect min-threshold cell ${q} ${bytesToCells(pg.ecnKminBytes, r.silicon.cellSizeBytes)}`,
           ` wrr-queue random-detect probability ${q} ${pg.ecnPmaxPercent}`,
+          ` wrr-queue random-detect sample-weight ${q} 0`,
           ` qos queue ${q} ecn`,
         );
       }
@@ -287,18 +276,19 @@ function rgos(c: PlannerConfig, r: CalculationResult, targets: Target[], notes: 
     }
   }
   notes.push(
-    '按 B0606 缺省 CoS→出口队列与优先级→PG 映射生成。请先回读映射和 nodrop 支持的视图。MTU、XOFF/XON 与池配额按目标芯片配置。',
+    '按 B0606 缺省 CoS→出口队列与优先级→PG 映射生成。请先回读映射和 nodrop 支持的视图。先按接口当前门限核对 WRED 写入顺序与 Cell 单位。MTU、XOFF/XON 与池配额按目标芯片配置。',
   );
   return lines.join('\n');
 }
 
 function sonic(
-  vendor: VendorId,
+  vendor: 'sonic_bcm' | 'sonic_mlnx',
   c: PlannerConfig,
   r: CalculationResult,
   targets: Target[],
   notes: string[],
 ): string {
+  const pollMs = c.sonicWatchdogPollMs?.[vendor];
   const mellanox = vendor === 'sonic_mlnx';
   const shared = c.headroomPoolMode === 'shared_shp' && r.silicon.supportsShp;
   const table = (): Record<string, Record<string, string>> => ({});
@@ -338,11 +328,13 @@ function sonic(
         pfc_to_queue_map: 'ROCE_PLAN',
         pfc_enable: priorities.join(','),
       };
-      watchdog[port] = {
-        action: 'drop',
-        detection_time: String(pg.watchdogDetectMs),
-        restoration_time: String(pg.watchdogRestoreMs),
-      };
+      if (pollMs !== undefined) {
+        watchdog[port] = {
+          action: 'drop',
+          detection_time: String(Math.max(pollMs, pg.watchdogDetectMs)),
+          restoration_time: String(Math.max(pollMs, pg.watchdogRestoreMs)),
+        };
+      }
       for (const p of priorities) {
         pgs[port + '|' + p] = { profile: name };
         queues[port + '|' + p] = { wred_profile: profile };
@@ -350,8 +342,11 @@ function sonic(
     }
   }
   notes.push(
-    'CONFIG_DB 增量片段。核对 HwSKU、PORT、已有 QoS 映射和缓冲管理模式。合并未规划 DSCP 的原映射，替换重叠的 PG／QUEUE 范围项。池 size 沿用目标 ASIC 的实际配置。先核实所有引用该池的 profile 阈值模式及 watchdog 轮询周期。共享池按 ASIC 核准 xoff；关闭 SHP 时须同步清零现有 over_subscribe_ratio。',
+    'CONFIG_DB 增量片段。核对 HwSKU、PORT、已有 QoS 映射和缓冲管理模式。合并未规划 DSCP 的原映射，替换重叠的 PG／QUEUE 范围项。池 size 沿用目标 ASIC 的实际配置。先核实池内各 profile 的阈值模式以及 ASIC 缓冲管理器回读的 xon、xoff 和 size。共享池按 ASIC 核准 xoff；关闭 SHP 时须同步清零现有 over_subscribe_ratio。',
   );
+  notes.push(pollMs === undefined
+    ? '当前片段省略 PFC_WD。填入目标设备 PFC_WD|GLOBAL 的软件轮询周期后可生成端口项。'
+    : `PFC_WD 使用目标轮询周期 ${pollMs} ms 作为检测与恢复时间的下限。请回读端口实际配置。`);
   const pool = {
     type: 'ingress',
     mode: c.xoffMode,
@@ -369,7 +364,7 @@ function sonic(
       PORT_QOS_MAP: ports,
       WRED_PROFILE: wred,
       QUEUE: queues,
-      PFC_WD: watchdog,
+      ...(pollMs === undefined ? {} : { PFC_WD: watchdog }),
     },
     null,
     2,
@@ -430,26 +425,32 @@ function cumulus(c: PlannerConfig, targets: Target[], notes: string[]): string {
 function eos(c: PlannerConfig, r: CalculationResult, targets: Target[], notes: string[]): string {
   const primary = Math.min(...c.losslessPriorities);
   const lines = [
+    'configure terminal',
     `qos map dscp ${c.roceDscp} to traffic-class ${primary}`,
     `qos map dscp ${c.cnpDscp} to traffic-class ${c.cnpPriority}`,
-    'priority-flow-control pause watchdog default timeout 0.1',
-    'priority-flow-control pause watchdog default recovery-time 0.2',
+    'priority-flow-control pause watchdog default timeout 0.2',
+    'priority-flow-control pause watchdog default recovery-time 0.4',
   ];
   const jericho = r.silicon.architecture === 'voq_deep';
+  const documentedPmax = c.deviceId === 'bcm_jericho2';
   for (const { result: pg, ports, priorities } of targets) {
     for (const view of interfaceViews('arista', ports)) {
-      lines.push(view, ' mtu ' + pg.group.mtuBytes, ' qos trust dscp', ' priority-flow-control mode on');
+      lines.push(view, ' mtu ' + pg.group.mtuBytes, ' qos trust dscp', ' priority-flow-control on');
       for (const p of priorities) {
         lines.push(
           ` priority-flow-control priority ${p} no-drop`,
           ` ${jericho ? 'tx-queue' : 'uc-tx-queue'} ${p}`,
-          `  random-detect ecn minimum-threshold ${formatKBInt(pg.ecnKminBytes)} kbytes maximum-threshold ${formatKBInt(pg.ecnKmaxBytes)} kbytes max-mark-probability ${pg.ecnPmaxPercent}`,
+          jericho
+            ? `  random-detect ecn minimum-threshold ${formatKBInt(pg.ecnKminBytes)} kbytes maximum-threshold ${formatKBInt(pg.ecnKmaxBytes)} kbytes` +
+                (documentedPmax ? ` max-mark-probability ${pg.ecnPmaxPercent}` : '')
+            : `  random-detect ecn minimum-threshold ${pg.ecnKminBytes} bytes maximum-threshold ${pg.ecnKmaxBytes} bytes`,
           ' exit',
         );
       }
       lines.push('exit');
     }
   }
+  if (!documentedPmax) notes.push('当前 EOS 参考段使用阈值语法，ECN 最大标记概率按目标硬件支持的语法和回读值确认。');
   notes.push(
     '按目标 ASIC 核对 TC→TX 队列映射、ECN 概率支持和 watchdog 队列带宽保证。Headroom、XOFF/XON 与池配额须用目标 EOS 平台的 MMU 配置。',
   );
@@ -472,6 +473,23 @@ export function generateVendorCli(
   }));
   const problems = result.diagnostics.filter((d) => d.severity === 'error').map((d) => d.title);
   const notes: string[] = [];
+  if (vendor === 'h3c') {
+    if (config.xoffMode === 'dynamic' && h3cR932xDynamicRatio(config.dynamicTh) === undefined) {
+      problems.push('当前规划 α 在 H3C R932x 导出模板的对照档位之外。');
+    }
+    if ((result.budget.s9825HeadroomCellsPerItm ?? 0) > 257862) {
+      problems.push('S9825 每个 ITM 的 Headroom 池超出 R932x poolID 命令的 257862 cells 上限。');
+    }
+  }
+  if (vendor === 'sonic_bcm' || vendor === 'sonic_mlnx') {
+    const poll = config.sonicWatchdogPollMs?.[vendor];
+    if (poll !== undefined && (!Number.isInteger(poll) || poll < 100 || poll > 1000)) {
+      problems.push('SONiC PFC Watchdog 软件轮询周期须为 100–1000 ms 的整数。');
+    }
+    if (config.xoffMode === 'dynamic' && (!Number.isInteger(config.dynamicTh) || config.dynamicTh < -8 || config.dynamicTh > 7)) {
+      problems.push('SONiC BUFFER_PROFILE 的 dynamic_th 须为 -8–7 的整数。');
+    }
+  }
   const used = new Set<string>();
   const parents = new Set<string>();
   for (const { result: pg, ports } of targets) {
@@ -479,6 +497,18 @@ export function generateVendorCli(
       problems.push(
         `${pg.group.name} 需要 ${pg.group.portCount} 个 ${VENDOR_LABELS[vendor]} 实际接口，当前识别 ${ports.length} 个。`,
       );
+    }
+    if (vendor === 'huawei_ce' && config.xoffMode === 'dynamic') {
+      const level = pg.group.huaweiDynamicLevel;
+      if (level === undefined || !Number.isSafeInteger(level) || level < 0) {
+        problems.push(pg.group.name + ' 需要填写已在目标 VRP 核对的 Huawei XOFF dynamic 档位。');
+      }
+    }
+    if (vendor === 'nvidia_cumulus') {
+      const cableLength = Math.ceil(pg.group.cableLengthM);
+      if (!Number.isFinite(cableLength) || cableLength < 1 || cableLength > 100000) {
+        problems.push(pg.group.name + ' 的 NVUE PFC cable-length 须为 1–100000 m。');
+      }
     }
     for (const port of ports) {
       const key = port.toLowerCase();
@@ -495,17 +525,27 @@ export function generateVendorCli(
     if (vendor === 'h3c') {
       if (pg.group.mtuBytes + 22 > 9216)
         problems.push(pg.group.name + ' 的单 VLAN 帧长超出 9216 B 模板范围，请核实目标版本或调整三层 MTU。');
-      const cells = bytesToCells(pg.xoffTypicalBytes, result.silicon.cellSizeBytes);
-      if (config.xoffMode === 'static' && (cells < 48 || cells > 257862))
+      const cells = (bytes: number) => bytesToCells(bytes, result.silicon.cellSizeBytes);
+      const xoffCells = cells(pg.xoffTypicalBytes);
+      const kmin = cells(pg.ecnKminBytes);
+      const kmax = cells(pg.ecnKmaxBytes);
+      if (kmin < 0 || kmax > 257862 || kmax <= kmin) {
+        problems.push(pg.group.name + ' 的 R932x WRED 门限须在 0–257862 cells 范围内，且高门限大于低门限。');
+      }
+      if (config.xoffMode === 'static' && (xoffCells < 48 || xoffCells > 257862))
         problems.push(pg.group.name + ' 的静态 XOFF 超出 R932x 的 48–257862 cells 范围。');
       if (
         [
           pg.headroom.totalHeadroomCells,
           pg.guaranteedCells,
-          bytesToCells(pg.xonOffsetBytes, result.silicon.cellSizeBytes),
+          cells(pg.xonOffsetBytes),
         ].some((n) => n > 257862)
       )
         problems.push(pg.group.name + ' 的 PFC 缓冲参数超出 R932x 范围。');
+    }
+    if (vendor === 'arista' && result.silicon.architecture === 'shared_mmu' &&
+      (pg.ecnKminBytes < 1 || pg.ecnKmaxBytes > 9584640 || pg.ecnKminBytes >= pg.ecnKmaxBytes)) {
+      problems.push(pg.group.name + ' 的 EOS Tomahawk ECN 门限须在 1–9584640 B 范围内，且高门限大于低门限。');
     }
     if (
       vendor === 'sonic_mlnx' &&

@@ -13,7 +13,10 @@ export const portExamples: Record<VendorId, string> = {
 
 export function portText(config: PlannerConfig, group: PortGroupInput, vendor: VendorId): string {
   const native = getDevicePreset(config.deviceId).vendor;
-  return group.vendorInterfaces?.[vendor] ?? (native === vendor ? (group.interfaceRange ?? '') : '');
+  const legacyCe9860 = config.deviceId === 'huawei_ce9860_4c' &&
+    (group.interfaceRange === '400GE1/0/1 to 400GE1/0/16' || group.interfaceRange === '400GE1/0/17 to 400GE1/0/32');
+  return group.vendorInterfaces?.[vendor] ??
+    (native === vendor && !legacyCe9860 ? group.interfaceRange ?? '' : '');
 }
 
 const portSyntax: Record<VendorId, RegExp> = {

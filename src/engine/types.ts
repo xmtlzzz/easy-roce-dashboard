@@ -56,6 +56,8 @@ export interface PortGroupInput {
   vendorInterfaces?: Partial<Record<VendorId, string>>;
   /** Used by the Mellanox dedicated headroom calculation for 8-lane ports. */
   lanes?: number;
+  /** Huawei XOFF setting read from the target device or its version-specific reference. */
+  huaweiDynamicLevel?: number;
 }
 
 export interface DevicePreset {
@@ -87,6 +89,7 @@ export interface DevicePreset {
   /** Default dynamic_th exponent (alpha = 2^dynamicTh) */
   defaultDynamicTh: number;
   portSpec: string;
+  hardwareReference?: string;
   notes: string;
   defaultTopology: TopologyMode;
   defaultPortGroups: Omit<PortGroupInput, 'id'>[];
@@ -136,6 +139,8 @@ export interface PlannerConfig {
   /** CNP DSCP value */
   cnpDscp: number;
   portGroups: PortGroupInput[];
+  /** Existing software PFC watchdog polling interval on the target SONiC device. */
+  sonicWatchdogPollMs?: Partial<Record<'sonic_bcm' | 'sonic_mlnx', number>>;
 }
 
 export interface HeadroomBreakdown {
@@ -227,7 +232,6 @@ export interface PortGroupResult {
   groupGuaranteedBytes: number;
   /** Vendor dialect translated fields */
   dialects: {
-    huaweiDynamicIndex: number;
     sonicDynamicTh: number;
     sonicXoffBytes: number; // Headroom in SONiC!
     sonicXonBytes: number;
@@ -261,6 +265,8 @@ export interface BufferBudgetSummary {
   losslessGuaranteedBytes: number;
   nominalHeadroomBytes: number;
   allocatedHeadroomPoolBytes: number;
+  /** R932x poolID 0 applies a single headroom cell limit to both S9825 ITMs. */
+  s9825HeadroomCellsPerItm?: number;
   effectiveOversubscription: number;
   remainingSharedBytes: number;
   perPipeRemainingSharedBytes: number;
@@ -294,7 +300,6 @@ export interface CalculationResult {
   };
   alpha: number;
   alphaLabel: string;
-  huaweiDynamicIndex: number;
   budget: BufferBudgetSummary;
   portGroupResults: PortGroupResult[];
   diagnostics: DiagnosticItem[];

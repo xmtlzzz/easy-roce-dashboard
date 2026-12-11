@@ -49,7 +49,7 @@ export function exportMarkdownReport(
     `- **芯片架构**：${result.silicon.architecture === 'voq_deep' ? `深缓存 VOQ（${result.silicon.totalBufferMB} MB SRAM + ${((result.silicon.hbmBufferMB ?? 0) / 1024).toFixed(0)} GB HBM）` : `浅缓存共享内存 MMU（${result.silicon.totalBufferMB} MB SRAM，${result.silicon.mmuPipes} Pipe/ITM）`}`,
     `- **MMU Cell 大小**：${result.silicon.cellSizeBytes} Bytes`,
     `- **业务场景档位**：${TRAFFIC_PROFILES[config.trafficProfile].label}`,
-    `- **XOFF 模式**：${config.xoffMode === 'dynamic' ? `动态 Alpha (α = ${result.alphaLabel}, dynamic_th = ${config.dynamicTh}, 华为参考 dynamic ${result.huaweiDynamicIndex})` : '静态门限'}`,
+    `- **XOFF 模式**：${config.xoffMode === 'dynamic' ? `动态 Alpha (α = ${result.alphaLabel}, dynamic_th = ${config.dynamicTh})` : '静态门限'}`,
     `- **Headroom 池策略**：${config.headroomPoolMode === 'shared_shp' ? `共享池 SHP（超分比 ${result.budget.effectiveOversubscription.toFixed(1)}:1）` : '每端口独占 Headroom'}`,
     `- **端网协同队列**：RoCE 数据 DSCP=${config.roceDscp} → Priority ${Math.min(...config.losslessPriorities)}（开启 PFC）；CNP DSCP=${config.cnpDscp} → Priority ${config.cnpPriority}（严禁 PFC）`,
     ``,
@@ -136,7 +136,7 @@ export function exportCsvTable(config: PlannerConfig, result: CalculationResult)
     'ECN_Pmax(%)',
     'Watchdog检测(ms)',
     'Watchdog恢复(ms)',
-    '华为Dynamic档位',
+    '华为Dynamic档位（设备输入）',
     'SONiC_xoff_即Headroom(B)',
     'SONiC_dynamic_th',
   ];
@@ -168,7 +168,7 @@ export function exportCsvTable(config: PlannerConfig, result: CalculationResult)
       r.ecnPmaxPercent,
       r.watchdogDetectMs,
       r.watchdogRestoreMs,
-      config.xoffMode === 'dynamic' ? r.dialects.huaweiDynamicIndex : '',
+      config.xoffMode === 'dynamic' ? g.huaweiDynamicLevel ?? '' : '',
       r.dialects.sonicXoffBytes,
       config.xoffMode === 'dynamic' ? config.dynamicTh : '',
     ]

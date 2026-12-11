@@ -744,13 +744,18 @@ export function auditHuaweiConfig(
       targetScenario === 'storage' ? 'storage_conservative' : 'ai_training';
     baseCfg.losslessPriorities = [...new Set(pfcEnabledInterfaces.flatMap(i => i.activePriorities))].sort((a,b) => a-b);
     const groups: PortGroupInput[] = [];
-    const byRole = new Map<string, ParsedInterfacePfc[]>();
+    const byRole = new Map<string, { interfaces: ParsedInterfacePfc[]; dynamicLevel?: number }>();
     for (const iface of pfcEnabledInterfaces) {
-      const key = [iface.speedGbps, iface.isPeerLinkMember, [...iface.activePriorities].sort().join(',')].join('/');
-      if (!byRole.has(key)) byRole.set(key, []);
-      byRole.get(key)!.push(iface);
+      const levels = iface.activePriorities.map(p => {
+        const queue = iface.queues.find(q => q.queueId === p);
+        return queue?.xoffMode === 'dynamic' ? queue.xoffValue : undefined;
+      });
+      const dynamicLevel = levels.every(level => level === levels[0]) ? levels[0] : undefined;
+      const key = [iface.speedGbps, iface.isPeerLinkMember, [...iface.activePriorities].sort().join(','), dynamicLevel].join('/');
+      if (!byRole.has(key)) byRole.set(key, { interfaces: [], dynamicLevel });
+      byRole.get(key)!.interfaces.push(iface);
     }
-    for (const list of byRole.values()) {
+    for (const { interfaces: list, dynamicLevel } of byRole.values()) {
       const first = list[0];
       const peer = first.isPeerLinkMember;
       groups.push({
@@ -760,6 +765,7 @@ export function auditHuaweiConfig(
         peerType: peer ? 'switch_asic' : targetScenario === 'storage' ? 'storage_node' : 'rnic', mtuBytes: assumedMtuBytes,
         losslessQueues: first.activePriorities.length, losslessPriorities: [...first.activePriorities],
         interfaceRange: list.map(i => i.name).join(','),
+        ...(dynamicLevel === undefined ? {} : { huaweiDynamicLevel: dynamicLevel }),
       });
     }
     baseCfg.portGroups = groups;
