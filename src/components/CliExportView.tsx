@@ -41,6 +41,7 @@ export const CliExportView: React.FC<CliExportViewProps> = ({
 }) => {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const cli = generateVendorCli(vendor, config, result);
+  const sonic = vendor === 'sonic_bcm' || vendor === 'sonic_mlnx';
 
   const copyText = async (key: string, text: string) => {
     try {
@@ -118,6 +119,21 @@ export const CliExportView: React.FC<CliExportViewProps> = ({
                 onChange={e => onChangeConfig({...config, portGroups: config.portGroups.map(g => g.id !== group.id ? g :
                   {...g, vendorInterfaces: {...g.vendorInterfaces, [vendor]: e.target.value}})})} />
             </label>
+            {vendor === 'huawei_ce' && config.xoffMode === 'dynamic' && (
+              <label className="text-xs">Huawei XOFF dynamic 档位
+                <input
+                  type="number" min="0" step="1" className="field-input w-full"
+                  value={group.huaweiDynamicLevel ?? ''} placeholder="按目标 VRP 核对"
+                  onChange={e => {
+                    const level = e.target.value === '' ? undefined : e.target.valueAsNumber;
+                    onChangeConfig({
+                      ...config,
+                      portGroups: config.portGroups.map(g => g.id === group.id ? {...g, huaweiDynamicLevel: level} : g),
+                    });
+                  }}
+                />
+              </label>
+            )}
             {vendor === 'sonic_mlnx' && (config.headroomPoolMode === 'dedicated' || !result.silicon.supportsShp) && (
               <label className="text-xs">每口 lanes
                 <select className="field-input" value={group.lanes ?? ''} onChange={e => onChangeConfig({
@@ -129,6 +145,18 @@ export const CliExportView: React.FC<CliExportViewProps> = ({
             )}
           </div>
         ))}
+        {sonic && (
+          <label className="text-xs w-fit">设备 PFC Watchdog 软件轮询周期（ms）
+            <input
+              type="number" min="100" max="1000" step="1" className="field-input w-full"
+              value={config.sonicWatchdogPollMs?.[vendor] ?? ''} placeholder="PFC_WD|GLOBAL · POLL_INTERVAL"
+              onChange={e => {
+                const poll = e.target.value === '' ? undefined : e.target.valueAsNumber;
+                onChangeConfig({...config, sonicWatchdogPollMs: {...config.sonicWatchdogPollMs, [vendor]: poll}});
+              }}
+            />
+          </label>
+        )}
       </fieldset>
       {cli.problems.length > 0 && <div className="panel p-4" role="alert">
         <strong>请更正以下项目后生成配置</strong>
@@ -153,6 +181,7 @@ export const CliExportView: React.FC<CliExportViewProps> = ({
               {cli.filename}
             </span>
             <a href={cli.referenceUrl} target="_blank" rel="noreferrer" className="text-[11px] text-[var(--accent)] underline">{cli.verificationSource}</a>
+            <a href="https://github.com/xmtlzzz/easy-roce-dashboard/blob/main/vendor-parameters.md" target="_blank" rel="noreferrer" className="text-[11px] text-[var(--accent)] underline">厂商参数核对表</a>
           </div>
           <div className="flex items-center gap-2">
             <button

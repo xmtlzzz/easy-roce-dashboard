@@ -5,7 +5,6 @@ import {
   MEDIA_PRESETS,
   TRAFFIC_PROFILES,
   dynamicThToAlphaLabel,
-  dynamicThToHuaweiIndex,
   getDevicePreset,
 } from './presets';
 import type {
@@ -188,7 +187,6 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
 
   const alpha = Math.pow(2, config.dynamicTh);
   const alphaLabel = dynamicThToAlphaLabel(config.dynamicTh);
-  const huaweiDynamicIndex = dynamicThToHuaweiIndex(config.dynamicTh);
 
   const safeGroups: PortGroupInput[] =
     config.portGroups.length > 0
@@ -254,12 +252,46 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
     config.headroomPoolMode === 'shared_shp' && silicon.supportsShp
       ? Math.max(1, config.shpOversubscription)
       : 1;
-  const allocatedHeadroomPoolBytes = nominalHeadroomBytes / effectiveOversubscription;
-
   const totalSramBytes = silicon.totalBufferMB * 1024 * 1024;
   const perPipeSramBytes = totalSramBytes / silicon.mmuPipes;
   const systemReservedBytes = totalSramBytes * (1 - silicon.usableRatio);
-  const lossyMinBytes = totalLosslessPorts * ceilToCell(4096, silicon.cellSizeBytes);
+  const lossyPerPort = ceilToCell(4096, silicon.cellSizeBytes);
+  const lossyMinBytes = totalLosslessPorts * lossyPerPort;
+
+  // The documented S9825-64D port map and poolID 0 command use two ingress ITMs.
+  const useS9825Map = config.deviceId === 'h3c_s9825_64d' && silicon.mmuPipes === 2;
+  const itmForGroup = new Map<string, number[]>();
+  const itms = Array.from({ length: 2 }, () => ({
+    ports: 0, pgs: 0, headroomCells: 0, remaining: perPipeSramBytes * silicon.usableRatio,
+  }));
+  if (useS9825Map) {
+    for (const { group, guaranteedBytes, headroom } of precomputed) {
+      const ports = resolveGroupPorts(config, group, 'h3c');
+      const numbers = ports.map(p => Number(p.match(/^FourHundredGigE1\/0\/(\d+)$/i)?.[1]));
+      if (numbers.length !== group.portCount || numbers.some(n => !Number.isInteger(n) || n < 1 || n > 64)) continue;
+      const usedItms = new Set<number>();
+      for (const n of numbers) {
+        const index = n <= 32 ? 0 : 1;
+        const itm = itms[index];
+        usedItms.add(index);
+        itm.ports++;
+        itm.pgs += group.losslessQueues;
+        itm.headroomCells += group.losslessQueues * headroom.totalHeadroomCells;
+        itm.remaining -= lossyPerPort + group.losslessQueues * guaranteedBytes;
+      }
+      itmForGroup.set(group.id, [...usedItms]);
+    }
+  }
+  const exactItms = useS9825Map && itmForGroup.size === precomputed.length;
+  const s9825HeadroomCellsPerItm = exactItms
+    ? Math.ceil(Math.max(...itms.map(itm => itm.headroomCells)) / effectiveOversubscription)
+    : undefined;
+  const allocatedHeadroomPoolBytes = s9825HeadroomCellsPerItm === undefined
+    ? nominalHeadroomBytes / effectiveOversubscription
+    : s9825HeadroomCellsPerItm * silicon.cellSizeBytes * itms.length;
+  if (s9825HeadroomCellsPerItm !== undefined) {
+    for (const itm of itms) itm.remaining -= s9825HeadroomCellsPerItm * silicon.cellSizeBytes;
+  }
 
   const remainingSharedBytes = Math.max(
     0,
@@ -309,6 +341,7 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
     losslessGuaranteedBytes,
     nominalHeadroomBytes,
     allocatedHeadroomPoolBytes,
+    s9825HeadroomCellsPerItm,
     effectiveOversubscription,
     remainingSharedBytes,
     perPipeRemainingSharedBytes,
@@ -320,31 +353,6 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
   };
 
   // Pass 2: compute per-group XOFF, XON, ECN, decay curves, watchdog, dialects
-  // S9825-64D ports 1–32 and 33–64 belong to independent ingress ITMs.
-  const useS9825Map = config.deviceId === 'h3c_s9825_64d' && silicon.mmuPipes === 2;
-  const itmForGroup = new Map<string, number[]>();
-  const itms = Array.from({ length: 2 }, () => ({
-    ports: 0, pgs: 0, remaining: perPipeSramBytes * silicon.usableRatio,
-  }));
-  if (useS9825Map) {
-    for (const { group, guaranteedBytes, headroom } of precomputed) {
-      const ports = resolveGroupPorts(config, group, 'h3c');
-      const numbers = ports.map(p => Number(p.match(/^FourHundredGigE1\/0\/(\d+)$/i)?.[1]));
-      if (numbers.length !== group.portCount || numbers.some(n => !Number.isInteger(n) || n < 1 || n > 64)) continue;
-      const usedItms = new Set<number>();
-      for (const n of numbers) {
-        const index = n <= 32 ? 0 : 1;
-        const itm = itms[index];
-        usedItms.add(index);
-        itm.ports++;
-        itm.pgs += group.losslessQueues;
-        itm.remaining -= ceilToCell(4096, silicon.cellSizeBytes) + group.losslessQueues *
-          (guaranteedBytes + headroom.totalHeadroomBytes / effectiveOversubscription);
-      }
-      itmForGroup.set(group.id, [...usedItms]);
-    }
-  }
-  const exactItms = useS9825Map && itmForGroup.size === precomputed.length;
   const ecnTargets = getEcnDelayTargets(config.ecnStyle);
 
   const portGroupResults: PortGroupResult[] = precomputed.map(
@@ -585,7 +593,6 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
           group.portCount * group.losslessQueues * headroom.totalHeadroomBytes,
         groupGuaranteedBytes: group.portCount * group.losslessQueues * guaranteedBytes,
         dialects: {
-          huaweiDynamicIndex,
           sonicDynamicTh: config.dynamicTh,
           sonicXoffBytes,
           sonicXonBytes,
@@ -693,7 +700,7 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
       category: 'watermark',
       title: `动态 Alpha 偏激进（α = ${alphaLabel}，单口可占 ${Math.round((alpha / (1 + alpha)) * 100)}% 共享池）`,
       detail: `单口拥塞时可能霸占超过三分之二的共享缓存，导致同芯片其他正常端口或 BGP/LLDP 控制面队列丢包。`,
-      fix: `高密智算交换机通常推荐 α = 1/8 至 1/2（dynamic_th = -3 ~ -1，华为约 dynamic 4 ~ 6），并压低有损队列 0 权重。`,
+      fix: `高密智算交换机通常推荐 α = 1/8 至 1/2（SONiC dynamic_th = -3 ~ -1），并压低有损队列 0 权重。`,
     });
   }
 
@@ -819,7 +826,6 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
     silicon,
     alpha,
     alphaLabel,
-    huaweiDynamicIndex,
     budget,
     portGroupResults,
     diagnostics,

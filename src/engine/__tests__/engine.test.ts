@@ -108,6 +108,7 @@ describe('Multi-Vendor CLI Generator & URL Share Roundtrip', () => {
 
   it('generates calibrated Huawei V300R025 CLI syntax cleanly without management IPs', () => {
     const cfg = createDefaultConfig('huawei_ce6885l_48ys8cq');
+    for (const group of cfg.portGroups) group.huaweiDynamicLevel = 4;
     const res = calculateRocePlan(cfg);
     const cli = generateVendorCli('huawei_ce', cfg, res);
 

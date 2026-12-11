@@ -1,6 +1,7 @@
 import React from 'react';
 import { AlertTriangle, ShieldCheck } from 'lucide-react';
-import { formatKBInt, formatUs } from '../engine/format';
+import { bytesToCells, formatKBInt, formatUs } from '../engine/format';
+import { h3cR932xDynamicRatio } from '../engine/presets';
 import type { CalculationResult, PlannerConfig, PortGroupResult } from '../engine/types';
 
 interface DialectTableProps {
@@ -12,6 +13,7 @@ interface DialectTableProps {
 export const DialectTable: React.FC<DialectTableProps> = ({ config, result, activeRes }) => {
   const c = result.silicon.cellSizeBytes;
   const d = activeRes.dialects;
+  const ratio = h3cR932xDynamicRatio(config.dynamicTh);
 
   const kpis = [
     {
@@ -25,7 +27,7 @@ export const DialectTable: React.FC<DialectTableProps> = ({ config, result, acti
       value: `${formatKBInt(activeRes.xoffTypicalBytes)} KB`,
       sub:
         config.xoffMode === 'dynamic'
-          ? `α = ${result.alphaLabel} · 华为 dynamic ${d.huaweiDynamicIndex}`
+          ? `模型 α = ${result.alphaLabel}`
           : '静态固定门限',
       tone: 'text-[var(--sig-xoff)]',
     },
@@ -83,8 +85,8 @@ export const DialectTable: React.FC<DialectTableProps> = ({ config, result, acti
               <tr className="border-b border-[var(--border-strong)] text-[11px] text-[var(--ink-muted)]">
                 <th className="py-2 pr-3 font-semibold">物理含义</th>
                 <th className="py-2 px-3 font-semibold">统一物理值</th>
-                <th className="py-2 px-3 font-semibold">华为 CE (V300R025)</th>
-                <th className="py-2 px-3 font-semibold">H3C / 锐捷</th>
+                <th className="py-2 px-3 font-semibold">华为 CE（参考）</th>
+                <th className="py-2 px-3 font-semibold">H3C R932x</th>
                 <th className="py-2 px-3 font-semibold">SONiC (Broadcom)</th>
                 <th className="py-2 pl-3 font-semibold">SONiC (Mellanox)</th>
               </tr>
@@ -100,7 +102,7 @@ export const DialectTable: React.FC<DialectTableProps> = ({ config, result, acti
                 <td className="py-2 px-3 text-[var(--accent)]">
                   guaranteed {formatKBInt(activeRes.guaranteedBytes)} kbytes
                 </td>
-                <td className="py-2 px-3">min {formatKBInt(activeRes.guaranteedBytes)} KB</td>
+                <td className="py-2 px-3">reserved-buffer {activeRes.guaranteedCells} cells</td>
                 <td className="py-2 px-3">size: {d.sonicBcmSizeBytes}</td>
                 <td className="py-2 pl-3">
                   size: {d.sonicMlnxSizeBytes} <span className="text-[var(--ink-muted)]">{config.headroomPoolMode === 'shared_shp' && result.silicon.supportsShp ? '共享池 · xon' : '独占 · 含 lane 补偿'}</span>
@@ -117,10 +119,14 @@ export const DialectTable: React.FC<DialectTableProps> = ({ config, result, acti
                 </td>
                 <td className="py-2 px-3 text-[var(--sig-xoff)]">
                   {config.xoffMode === 'dynamic'
-                    ? `xoff dynamic ${d.huaweiDynamicIndex}`
+                    ? (activeRes.group.huaweiDynamicLevel === undefined ? '档位待核对' : `xoff dynamic ${activeRes.group.huaweiDynamicLevel}（设备输入）`)
                     : `xoff static ${formatKBInt(activeRes.xoffTypicalBytes)} kbytes`}
                 </td>
-                <td className="py-2 px-3">{config.xoffMode === 'dynamic' ? 'α ' + result.alphaLabel : '静态门限'}</td>
+                <td className="py-2 px-3">
+                  {config.xoffMode === 'dynamic'
+                    ? (ratio === undefined ? '档位待核对' : `ingress-buffer dynamic ${ratio}`)
+                    : `static ${bytesToCells(activeRes.xoffTypicalBytes, c)} cells`}
+                </td>
                 {[d.sonicBcmSizeBytes, d.sonicMlnxSizeBytes].map((reserved, i) => <td key={i} className="py-2 px-3">{config.xoffMode === 'dynamic' ? 'dynamic_th: ' + d.sonicDynamicTh : 'static_th: ' + (activeRes.xoffTypicalBytes >= reserved ? activeRes.xoffTypicalBytes - reserved : '超出可配置范围')}</td>)}
               </tr>
               <tr>
@@ -155,7 +161,7 @@ export const DialectTable: React.FC<DialectTableProps> = ({ config, result, acti
                   xon offset {formatKBInt(activeRes.xonOffsetBytes)} kbytes
                 </td>
                 <td className="py-2 px-3">
-                  xon-offset {formatKBInt(activeRes.xonOffsetBytes)} KB
+                  ingress-threshold-offset {bytesToCells(activeRes.xonOffsetBytes, c)} cells
                 </td>
                 <td className="py-2 px-3">
                   xon: {d.sonicXonBytes} / off: {d.sonicXonOffsetBytes}

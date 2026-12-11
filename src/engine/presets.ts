@@ -130,7 +130,7 @@ export const ROLE_LABELS: Record<PortRoleId, string> = {
 };
 
 export const VENDOR_LABELS: Record<VendorId, string> = {
-  huawei_ce: '华为 CloudEngine (V300R025)',
+  huawei_ce: '华为 CloudEngine',
   h3c: 'H3C Comware',
   ruijie: '锐捷 RGOS',
   sonic_bcm: 'SONiC (Broadcom)',
@@ -139,29 +139,13 @@ export const VENDOR_LABELS: Record<VendorId, string> = {
   arista: 'Arista EOS',
 };
 
-export const DYNAMIC_TH_OPTIONS = [
-  { th: -7, alpha: 1 / 128, label: '1/128', huaweiIdx: 0, desc: '极保守（压制有损队列）' },
-  { th: -6, alpha: 1 / 64, label: '1/64', huaweiIdx: 1, desc: '低份额（如华为 queue 0 dynamic 1）' },
-  { th: -5, alpha: 1 / 32, label: '1/32', huaweiIdx: 2, desc: '保守共享' },
-  { th: -4, alpha: 1 / 16, label: '1/16', huaweiIdx: 3, desc: '偏保守无损' },
-  { th: -3, alpha: 1 / 8, label: '1/8', huaweiIdx: 4, desc: '均衡推荐（高密端口常用）' },
-  { th: -2, alpha: 1 / 4, label: '1/4', huaweiIdx: 5, desc: 'AI 智算推荐（抗突发与公平平衡）' },
-  { th: -1, alpha: 1 / 2, label: '1/2', huaweiIdx: 6, desc: '偏激进（中低端口密度）' },
-  { th: 0, alpha: 1, label: '1', huaweiIdx: 7, desc: '高突发吸收（单口上限 50%）' },
-  { th: 1, alpha: 2, label: '2', huaweiIdx: 8, desc: '极激进（警惕单口霸池）' },
-  { th: 2, alpha: 4, label: '4', huaweiIdx: 9, desc: '极限单流（不推荐满配无损）' },
-];
-
-export function dynamicThToHuaweiIndex(th: number): number {
-  const found = DYNAMIC_TH_OPTIONS.find((o) => o.th === th);
-  if (found) return found.huaweiIdx;
-  return Math.max(0, Math.min(10, th + 7));
+export function dynamicThToAlphaLabel(th: number): string {
+  return th < 0 ? `1/${Math.pow(2, -th)}` : `${Math.pow(2, th)}`;
 }
 
-export function dynamicThToAlphaLabel(th: number): string {
-  const found = DYNAMIC_TH_OPTIONS.find((o) => o.th === th);
-  if (found) return found.label;
-  return th < 0 ? `1/${Math.pow(2, -th)}` : `${Math.pow(2, th)}`;
+// H3C Lossless Network Best Practices, table 2, representative ratios for each alpha band.
+export function h3cR932xDynamicRatio(dynamicTh: number): number | undefined {
+  return [0, 1, 3, 5, 11, 20, 33, 50, 66, 80][dynamicTh + 7];
 }
 
 export const DEVICE_PRESETS: DevicePreset[] = [
@@ -172,7 +156,7 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     vendorLabel: '华为 CloudEngine',
     series: 'CE6800 盒式接入',
     architecture: 'shared_mmu',
-    totalBufferMB: 32,
+    totalBufferMB: 16,
     mmuPipes: 1,
     usableRatio: 0.85,
     cellSizeBytes: 256,
@@ -182,7 +166,8 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     supportsShp: true,
     defaultDynamicTh: -3,
     portSpec: '48×25GE + 8×100GE',
-    notes: 'V300R025 常见 25G/100G 接入款型，支持 Slot 级共享 Headroom 池（qos buffer headroom-pool size）。实际可用池建议通过 display qos buffer 核对。',
+    hardwareReference: 'https://e.huawei.com/marketingcloud/pep/asset/20000001/Material/e687171a855f4d0dab293546f70a8a7d/M3T1A590N1190975590040166470/Huawei%20CloudEngine%206885L-48YS8CQ%20Data%20Center%20Switch%20Datasheet.pdf#page=8',
+    notes: '规格书标称 System Buffer 16 MB。Cell 大小、有效池占比与响应时延是规划输入，按实机回读校准。',
     defaultTopology: 'mlag_access',
     defaultPortGroups: [
       {
@@ -228,7 +213,8 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     supportsShp: true,
     defaultDynamicTh: -3,
     portSpec: '64×100GE',
-    notes: '100G RoCEv2 高密盒式主力，支持共享 Headroom Pool 与 AI-ECN。满配 64 口时务必开启 SHP 超分并控制在 1 个无损队列。',
+    hardwareReference: 'https://e.huawei.com/se/products/switches/data-center-switches/ce8800',
+    notes: '官网标称系统缓存 42 MB。多队列与共享 Headroom 池容量按目标 VRP 和实机回读校准。',
     defaultTopology: 'l3_clos',
     defaultPortGroups: [
       {
@@ -259,12 +245,12 @@ export const DEVICE_PRESETS: DevicePreset[] = [
   },
   {
     id: 'huawei_ce9860_4c',
-    name: '华为 CE9860 / CE8855 (400G)',
+    name: '华为 CE9860-4C-EI-A',
     vendor: 'huawei_ce',
     vendorLabel: '华为 CloudEngine',
     series: 'CE9800 400G 智算主力',
     architecture: 'shared_mmu',
-    totalBufferMB: 114,
+    totalBufferMB: 65,
     mmuPipes: 1,
     usableRatio: 0.86,
     cellSizeBytes: 254,
@@ -273,8 +259,9 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     switchPeerLatencyNs: 450,
     supportsShp: true,
     defaultDynamicTh: -2,
-    portSpec: '32×400GE / 64×200GE',
-    notes: '400G 智算中心 Leaf/Spine 常见规格（约 114MB 统一共享池口径），400G 下光纤长度与光模块 DSP 时延对 Headroom 影响显著。',
+    portSpec: '4×8 口 400GE 子卡，或 4×32 口 100GE 子卡',
+    hardwareReference: 'https://e.huawei.com/cn/products/switches/data-center-switches/ce9800',
+    notes: '官网标称整机系统缓存 65 MB。按子卡实际插槽与接口编号填写导出端口，按实机回读校准单池容量。',
     defaultTopology: 'l3_clos',
     defaultPortGroups: [
       {
@@ -287,7 +274,6 @@ export const DEVICE_PRESETS: DevicePreset[] = [
         peerType: 'rnic',
         mtuBytes: 4200,
         losslessQueues: 1,
-        interfaceRange: '400GE1/0/1 to 400GE1/0/16',
       },
       {
         name: 'Leaf 上行（接 Spine 400G 光纤）',
@@ -299,7 +285,6 @@ export const DEVICE_PRESETS: DevicePreset[] = [
         peerType: 'switch_asic',
         mtuBytes: 4200,
         losslessQueues: 1,
-        interfaceRange: '400GE1/0/17 to 400GE1/0/32',
       },
     ],
   },
@@ -322,7 +307,8 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     supportsShp: true,
     defaultDynamicTh: -2,
     portSpec: '单线卡 36×400GE（按单转发芯片/线卡核算）',
-    notes: '框式 VOQ + SRAM(OCB)/DRAM 深缓存架构。ECN 必须锚定在片上 SRAM 微秒级水线内，切忌按 GB 级总缓存百分比配 ECN 引发 Bufferbloat。',
+    hardwareReference: 'https://e.huawei.com/marketingcloud/pep/asset/20000001/Material/db5477d4a29e48adb41e002a4dd02630/M3T1A669N1214594318876422422/Huawei%20CloudEngine%2016800%20Plantform%20Line%20Cards%20and%20SFU.pdf',
+    notes: 'CEL36DQHG-X 规格为 36×400GE。48 MB SRAM、8 GB HBM 为模型假设，需按实际线卡校准。',
     defaultTopology: 'l3_clos',
     defaultPortGroups: [
       {
@@ -368,7 +354,8 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     supportsShp: true,
     defaultDynamicTh: -2,
     portSpec: '32×400G / 128×100G',
-    notes: '64MB 统一共享片上 SRAM，单 Cell 254B。注意 SONiC BUFFER_PROFILE 中 xoff 字段代表 Headroom 字节数，而非触发门限。',
+    hardwareReference: 'https://docs.broadcom.com/doc/56980-DS#page=12',
+    notes: 'BCM56980 规格列 64 MB 缓存。Cell 大小、有效池容量和端口映射按实际芯片型号与 HwSKU 核对。',
     defaultTopology: 'l3_clos',
     defaultPortGroups: [
       {
@@ -414,7 +401,8 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     supportsShp: true,
     defaultDynamicTh: -2,
     portSpec: '64×400G（双 ITM 架构，单 ITM ~57MB）',
-    notes: '约 113.7MB 片上 SRAM，双 ITM 逻辑池（部分场景按单 ITM 57MB 承载 32 口核算）。本工具自动按 mmuPipes=2 校核单 ITM 共享池衰减。',
+    hardwareReference: 'https://www.broadcom.com/products/ethernet-connectivity/switching/strataxgs/bcm56990-series',
+    notes: '64×400G 容量见规格。114 MiB、254 B Cell 与双 ITM 有效分配为模型参数，按实际 HwSKU 校准。',
     defaultTopology: 'l3_clos',
     defaultPortGroups: [
       {
@@ -460,7 +448,8 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     supportsShp: true,
     defaultDynamicTh: -2,
     portSpec: '64×800G / 128×400G（双 ITM）',
-    notes: '165.2MB 片上 SRAM，支持 800G RoCEv2 与认知路由。800G 下每 100m 光纤仅传播在途即达 100KB，必须开启 SHP 超分并严控长距光纤。',
+    hardwareReference: 'https://www.broadcom.com/products/ethernet-connectivity/switching/strataxgs/bcm78900-series',
+    notes: '800G 端口容量见规格。165 MiB、Cell 大小与双 ITM 有效分配为模型参数，按实际 HwSKU 校准。',
     defaultTopology: 'l3_clos',
     defaultPortGroups: [
       {
@@ -506,7 +495,8 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     supportsShp: true,
     defaultDynamicTh: -2,
     portSpec: '32×400G / 64×200G',
-    notes: '64MB 完全统一单池共享缓存，单 Cell 144B（小包 Cell 膨胀显著低于 254B 芯片）。下行按 16 个物理口各拆为 2×200G，上行保留 16 个 400G 口。',
+    hardwareReference: 'https://network.nvidia.com/files/doc-2020/pb-spectrum-3.pdf#page=1',
+    notes: 'SN4700 规格列 64 MB 缓存，Cumulus ASIC 监控手册列 144 B Cell。拆分口名称以实机为准。',
     defaultTopology: 'l3_clos',
     defaultPortGroups: [
       {
@@ -556,7 +546,8 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     supportsShp: true,
     defaultDynamicTh: -2,
     portSpec: '64×800G / 128×400G',
-    notes: '160MB 完全统一单池缓存，单 Cell 192B，配合自适应路由（AR）与精准 ECN 实现超大规模 RoCEv2 无损调度。',
+    hardwareReference: 'https://www.nvidia.cn/content/dam/networking-ethernet-switches-sn5600-datasheet-a4.pdf#page=5',
+    notes: 'SN5600 规格列 160 MB 缓存，Cumulus ASIC 监控手册列 192 B Cell。拆分口名称以实机为准。',
     defaultTopology: 'l3_clos',
     defaultPortGroups: [
       {
@@ -608,7 +599,8 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     supportsShp: true,
     defaultDynamicTh: -2,
     portSpec: '12×400G / 48×100G（双 Core，32MB SRAM + 8GB HBM2）',
-    notes: '经典 VOQ + 8GB HBM2 深缓存架构，天然消除跨出端口 HoLB，极适合跨园区长距 RoCE 或高扇入核心汇聚。',
+    hardwareReference: 'https://www.arista.com/assets/data/pdf/Whitepapers/7280R3-Platform-Architecture-WP.pdf#page=41',
+    notes: 'Arista 7280R3 架构白皮书列单 Jericho2 ASIC 32 MB OCB 与 8 GB HBM2。实际端口与可用配额按整机型号核对。',
     defaultTopology: 'l3_clos',
     defaultPortGroups: [
       {
@@ -656,7 +648,8 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     supportsShp: true,
     defaultDynamicTh: -2,
     portSpec: '18×800G / 36×400G 网络侧（单 BCM88890）',
-    notes: '面向万卡级 Scheduled Fabric / AI Spine 的深缓存 VOQ 芯片，ECN 仍应严控在片上 48MB SRAM 区间内以保持低尾时延。',
+    hardwareReference: 'https://www.broadcom.com/products/ethernet-connectivity/switching/stratadnx/bcm88890',
+    notes: '端口容量见 BCM88890 规格。48 MB OCB、8 GB HBM 与有效容量为模型参数，按目标整机回读校准。',
     defaultTopology: 'l3_clos',
     defaultPortGroups: [
       {
@@ -687,12 +680,12 @@ export const DEVICE_PRESETS: DevicePreset[] = [
   },
   {
     id: 'h3c_s9825_64d',
-    name: 'H3C S9825-64D (400G)',
+    name: 'H3C S9825-64D',
     vendor: 'h3c',
     vendorLabel: 'H3C Comware',
-    series: 'S9800 400G 智算主力',
+    series: 'S9825 400G 智算交换机',
     architecture: 'shared_mmu',
-    totalBufferMB: 114,
+    totalBufferMB: 451 * 254 / 1024, // 451 Ki cells × 254 bytes per cell, expressed in MiB.
     mmuPipes: 2,
     usableRatio: 0.86,
     cellSizeBytes: 254,
@@ -702,7 +695,8 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     supportsShp: true,
     defaultDynamicTh: -2,
     portSpec: '64×400GE',
-    notes: 'S9825-64D 的 1–32、33–64 口分属两个 ITM。114 MiB 为整机估算，产品规格列 56M，工程手册列 451K 个 254B Cell，请按目标设备回读校准。',
+    hardwareReference: 'https://www.h3c.com/en/Products_and_Solutions/InterConnect/Switches/Products/Data_Center/Aggregation/S9800/H3C_S9825/',
+    notes: 'S9825-64D 的 1–32、33–64 口分属两个 ITM。产品规格列 56M，最佳实践列整机 451K cells、254 B/Cell。模型按后者折算约 111.87 MiB，实际可用量按设备回读。',
     defaultTopology: 'l3_clos',
     defaultPortGroups: [
       {
@@ -748,7 +742,8 @@ export const DEVICE_PRESETS: DevicePreset[] = [
     supportsShp: true,
     defaultDynamicTh: -2,
     portSpec: '64×400GE',
-    notes: '锐捷 RGOS 400G AI Fabric 交换机，支持 MMU 动态 Alpha 水线、Headroom 与 ECN 联动。',
+    hardwareReference: 'https://www.ruijie.com.cn/cp/jh-shjzhx-sjzxhx/s698064qcjxh/',
+    notes: '官网标称交换缓存 113.66 MB。双池分配、Cell 大小和可用率仍为模型假设。',
     defaultTopology: 'l3_clos',
     defaultPortGroups: [
       {

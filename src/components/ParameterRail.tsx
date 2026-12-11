@@ -48,12 +48,12 @@ const MTU_OPTIONS = [
 ];
 const QUICK_LENGTHS = [3, 15, 100, 300, 2000];
 const QUICK_ALPHA_STEPS = [
-  { th: -4, label: '1/16', hw: 3 },
-  { th: -3, label: '1/8', hw: 4 },
-  { th: -2, label: '1/4', hw: 5 },
-  { th: -1, label: '1/2', hw: 6 },
-  { th: 0, label: '1', hw: 7 },
-  { th: 1, label: '2', hw: 8 },
+  { th: -4, label: '1/16' },
+  { th: -3, label: '1/8' },
+  { th: -2, label: '1/4' },
+  { th: -1, label: '1/2' },
+  { th: 0, label: '1' },
+  { th: 1, label: '2' },
 ];
 
 // Logarithmic mapping for smooth 1m -> 5000m cable length slider
@@ -180,7 +180,7 @@ export const ParameterRail: React.FC<ParameterRailProps> = ({
           <optgroup label="H3C / 锐捷国产智算主力">
             {DEVICE_PRESETS.filter((d) => d.vendor === 'h3c' || d.vendor === 'ruijie').map((d) => (
               <option key={d.id} value={d.id}>
-                {d.name} · {d.totalBufferMB}MB
+                {d.name} · {Number(d.totalBufferMB.toFixed(2))} MB
               </option>
             ))}
           </optgroup>
@@ -189,9 +189,15 @@ export const ParameterRail: React.FC<ParameterRailProps> = ({
         <div className="mt-2 px-2.5 py-1.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[11px] font-mono-num text-[var(--ink-secondary)] flex flex-wrap justify-between gap-1">
           <span>{preset.portSpec.split('（')[0]}</span>
           <span>
-            Cell {result.silicon.cellSizeBytes}B · {result.silicon.mmuPipes} Pipe
+            模型 Cell {result.silicon.cellSizeBytes}B · {result.silicon.mmuPipes} Pipe
           </span>
         </div>
+        <p className="mt-1.5 text-[11px] text-[var(--ink-muted)]">
+          {preset.notes}
+          {preset.hardwareReference && (
+            <> <a href={preset.hardwareReference} target="_blank" rel="noreferrer" className="text-[var(--accent)] underline">厂商规格</a></>
+          )}
+        </p>
 
         <label className="mt-2 inline-flex items-center gap-2 text-[11.5px] text-[var(--ink-secondary)] cursor-pointer select-none">
           <input
@@ -622,7 +628,7 @@ export const ParameterRail: React.FC<ParameterRailProps> = ({
         {/* Direct Dynamic Alpha Stepper */}
         <div>
           <div className="flex items-center justify-between mb-1">
-            <span className="field-label !mb-0">动态 XOFF 系数 α (华为 dynamic 档)</span>
+            <span className="field-label !mb-0">动态 XOFF 模型系数 α</span>
             <button
               type="button"
               onClick={() =>
@@ -645,7 +651,7 @@ export const ParameterRail: React.FC<ParameterRailProps> = ({
                     key={st.th}
                     type="button"
                     onClick={() => onChangeConfig({ ...config, dynamicTh: st.th })}
-                    title={`α = ${st.label}, SONiC dynamic_th = ${st.th}, 华为 dynamic ${st.hw}`}
+                    title={`α = ${st.label}, SONiC dynamic_th = ${st.th}`}
                     className={`py-1 rounded border text-center cursor-pointer transition-colors ${
                       active
                         ? 'bg-[var(--accent)] text-white border-[var(--accent)]'
@@ -656,7 +662,7 @@ export const ParameterRail: React.FC<ParameterRailProps> = ({
                       {st.label}
                     </div>
                     <div className={`font-mono-num text-[9px] ${active ? 'text-white/80' : 'text-[var(--ink-muted)]'}`}>
-                      d{st.hw}
+                      {st.th}
                     </div>
                   </button>
                 );

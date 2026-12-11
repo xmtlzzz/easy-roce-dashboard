@@ -40,10 +40,36 @@ describe('watermark limits and competition', () => {
     expect(pg.portsPerPipe).toBe(32);
     expect(pg.competingPgsPerPipe).toBe(64);
     expect(pg.decayCurve.at(-1)?.activePorts).toBe(64);
+    const { budget, silicon } = calculateRocePlan(cfg);
+    expect(budget.allocatedHeadroomPoolBytes).toBe(2 * budget.s9825HeadroomCellsPerItm! * silicon.cellSizeBytes);
+    expect(generate('h3c', cfg).configText).toContain(
+      `priority-flow-control poolID 0 headroom ${budget.s9825HeadroomCellsPerItm}`,
+    );
   });
 });
 
 describe('ports, bindings and NOS-specific syntax', () => {
+  it('uses documented Huawei hardware capacities and asks for actual CE9860 slots', () => {
+    expect(calculateRocePlan(createDefaultConfig()).silicon.totalBufferMB).toBe(16);
+    const cfg = createDefaultConfig('huawei_ce9860_4c');
+    expect(calculateRocePlan(cfg).silicon.totalBufferMB).toBe(65);
+    cfg.portGroups[0].interfaceRange = '400GE1/0/1 to 400GE1/0/16';
+    expect(generate('huawei_ce', cfg).problems.join(' ')).toContain('当前识别 0 个');
+  });
+
+  it('requires a positive supported cable length in NVUE', () => {
+    const cfg = createDefaultConfig('nvidia_spectrum3');
+    cfg.portGroups[0].cableLengthM = 0;
+    expect(generate('nvidia_cumulus', cfg).problems.join(' ')).toContain('cable-length');
+  });
+
+  it('checks the H3C WRED threshold ceiling in cells', () => {
+    const cfg = createDefaultConfig('h3c_s9825_64d');
+    const result = calculateRocePlan(cfg);
+    result.portGroupResults[0].ecnKmaxBytes = 257863 * result.silicon.cellSizeBytes;
+    expect(generateVendorCli('h3c', cfg, result).problems.join(' ')).toContain('WRED 门限');
+  });
+
   it('flags obsolete Spectrum-3 connector numbering in a saved plan', () => {
     const cfg = createDefaultConfig('nvidia_spectrum3');
     cfg.portGroups[1].interfaceRange = 'swp33-48';
@@ -81,6 +107,9 @@ describe('ports, bindings and NOS-specific syntax', () => {
   ] as const)('renders the chosen DSCP for %s', (vendor, id, command) => {
     const cfg = createDefaultConfig(id);
     cfg.roceDscp = 10;
+    if (vendor === 'huawei_ce') {
+      for (const group of cfg.portGroups) group.huaweiDynamicLevel = 4;
+    }
     const cli = generate(vendor, cfg);
     expect(cli.problems).toEqual([]);
     expect(cli.configText).toContain(command);
@@ -93,11 +122,14 @@ describe('ports, bindings and NOS-specific syntax', () => {
     if (vendor === 'ruijie') {
       expect(cli.configText).toContain('priority-flow-control nodrop 3 on');
       expect(cli.configText).toContain('qos queue 4 ecn');
+      expect(cli.configText).toContain('wrr-queue random-detect sample-weight 4 0');
       expect(cli.dialectWarning).toContain('500');
     }
     if (vendor === 'arista') {
       expect(cli.configText).toContain('priority-flow-control pause watchdog default timeout');
       expect(cli.configText).toContain(' tx-queue 3');
+      expect(cli.configText).toContain(' priority-flow-control on');
+      expect(cli.configText).not.toContain('max-mark-probability');
     }
   });
 
@@ -110,8 +142,15 @@ describe('ports, bindings and NOS-specific syntax', () => {
     const result = calculateRocePlan(cfg);
     const data = JSON.parse(generateVendorCli('sonic_bcm', cfg, result).configText);
     expect(Object.keys(data.BUFFER_PG)).toHaveLength(64);
-    expect(data.PFC_WD.Ethernet248.action).toBe('drop');
-    expect(data.PFC_WD.Ethernet1).toBeUndefined();
+    expect(data.PFC_WD).toBeUndefined();
+    cfg.sonicWatchdogPollMs = { sonic_bcm: 350 };
+    const withWd = JSON.parse(generate('sonic_bcm', cfg).configText);
+    expect(withWd.PFC_WD.Ethernet248).toEqual({ action: 'drop', detection_time: '350', restoration_time: '350' });
+    expect(withWd.PFC_WD.Ethernet1).toBeUndefined();
+    expect(withWd.PFC_WD.GLOBAL).toBeUndefined();
+    expect(withWd.PFC_WD.Ethernet504.restoration_time).toBe('400');
+    cfg.sonicWatchdogPollMs.sonic_bcm = 99;
+    expect(generate('sonic_bcm', cfg).problems.join(' ')).toContain('100–1000');
     const profile = data.BUFFER_PROFILE[data.BUFFER_PG['Ethernet8|3'].profile];
     expect(data.BUFFER_POOL.ingress_lossless_pool.mode).toBe('static');
     expect(profile.dynamic_th).toBeUndefined();
@@ -131,11 +170,13 @@ describe('audit and import', () => {
     '#',
     'interface 25GE1/0/3',
     ' dcb pfc enable mode manual',
+    ' dcb pfc buffer 3 xoff dynamic 4 xon offset 6 kbytes',
     ' qos queue 3 ecn',
     ' qos queue 3 wred mark3',
     '#',
     'interface 25GE1/0/8',
     ' dcb pfc enable mode manual',
+    ' dcb pfc buffer 3 xoff dynamic 5 xon offset 6 kbytes',
     '#',
     'interface 25GE1/0/4',
     ' dcb pfc buffer 3 hdrm 64 kbytes',
@@ -148,15 +189,25 @@ describe('audit and import', () => {
     expect(audit.findings.find((f) => f.id === 'audit-ecn-missing')?.detail).toContain('25GE1/0/8');
     expect(audit.findings.some((f) => f.id === 'audit-ecn-ok')).toBe(false);
     expect(audit.summary.missingHeadroom).toBe(2);
+    expect(audit.suggestedPlannerConfig?.portGroups.map(g => g.huaweiDynamicLevel)).toEqual([4, 5]);
     const cli = generate('huawei_ce', audit.suggestedPlannerConfig!);
     const roundTrip = auditHuaweiConfig(cli.configText);
+    expect(roundTrip.pfcEnabledInterfaces.map(i => i.queues[0].xoffValue)).toEqual([4, 5]);
     expect(roundTrip.pfcEnabledInterfaces.map((p) => p.name)).toEqual(['25GE1/0/3', '25GE1/0/8']);
     expect(roundTrip.findings.some((f) => f.id === 'audit-ecn-ok')).toBe(true);
   });
 
   it('rejects ranges crossing slots and expands the default Huawei export exactly', () => {
     expect(expandPorts('huawei_ce', '25GE1/0/3 to 25GE2/0/8')).toEqual([]);
-    const audit = auditHuaweiConfig(generate('huawei_ce', createDefaultConfig()).configText);
+    const cfg = createDefaultConfig();
+    const cli = generate('huawei_ce', cfg);
+    expect(cli.configText).toBe('');
+    expect(cli.problems.join(' ')).toContain('dynamic 档位');
+    for (const group of cfg.portGroups) group.huaweiDynamicLevel = 4;
+    cfg.dynamicTh = -2;
+    const configured = generate('huawei_ce', cfg);
+    expect(configured.configText).toContain('dcb pfc buffer 3 xoff dynamic 4 xon offset');
+    const audit = auditHuaweiConfig(configured.configText);
     expect(audit.summary.pfcPortCount).toBe(20);
   });
 });
