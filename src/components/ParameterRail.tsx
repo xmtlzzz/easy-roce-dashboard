@@ -43,6 +43,7 @@ const SPEED_OPTIONS: LinkSpeedGbps[] = [25, 50, 100, 200, 400, 800];
 const MTU_OPTIONS = [
   { value: 1500, label: '1500B (标准)' },
   { value: 4200, label: '4200B (RoCE 4KB)' },
+  { value: 9000, label: '9000B' },
   { value: 9216, label: '9216B (巨帧)' },
 ];
 const QUICK_LENGTHS = [3, 15, 100, 300, 2000];
@@ -102,7 +103,7 @@ export const ParameterRail: React.FC<ParameterRailProps> = ({
       peerType: 'switch_asic',
       mtuBytes: 4200,
       losslessQueues: 1,
-      interfaceRange: '100GE1/0/1 to 100GE1/0/8',
+      interfaceRange: '',
     };
     onChangeConfig({
       ...config,
@@ -551,7 +552,7 @@ export const ParameterRail: React.FC<ParameterRailProps> = ({
                         </select>
                       </div>
                       <div>
-                        <span className="field-label">帧 MTU</span>
+                        <span className="field-label">三层 MTU</span>
                         <select
                           className="field-input font-mono-num !text-[11.5px]"
                           value={g.mtuBytes}
@@ -571,7 +572,7 @@ export const ParameterRail: React.FC<ParameterRailProps> = ({
                             <button
                               key={q}
                               type="button"
-                              onClick={() => updateGroup(g.id, { losslessQueues: q })}
+                              onClick={() => updateGroup(g.id, { losslessQueues: q, losslessPriorities: undefined })}
                               className={`py-1 rounded text-[11px] font-mono-num border cursor-pointer ${
                                 g.losslessQueues === q
                                   ? 'bg-[var(--accent-soft)] text-[var(--accent)] border-[var(--accent)] font-semibold'
@@ -898,7 +899,7 @@ export const ParameterRail: React.FC<ParameterRailProps> = ({
                     className="field-input font-mono-num"
                     value={config.roceDscp}
                     onChange={(e) =>
-                      onChangeConfig({ ...config, roceDscp: Number(e.target.value) || 26 })
+                      onChangeConfig({ ...config, roceDscp: Math.min(63, Math.max(0, Number(e.target.value))) })
                     }
                   />
                 </div>
@@ -911,7 +912,7 @@ export const ParameterRail: React.FC<ParameterRailProps> = ({
                     className="field-input font-mono-num"
                     value={config.cnpDscp}
                     onChange={(e) =>
-                      onChangeConfig({ ...config, cnpDscp: Number(e.target.value) || 48 })
+                      onChangeConfig({ ...config, cnpDscp: Math.min(63, Math.max(0, Number(e.target.value))) })
                     }
                   />
                 </div>
@@ -924,7 +925,7 @@ export const ParameterRail: React.FC<ParameterRailProps> = ({
                     className="field-input font-mono-num"
                     value={config.cnpPriority}
                     onChange={(e) =>
-                      onChangeConfig({ ...config, cnpPriority: Number(e.target.value) || 6 })
+                      onChangeConfig({ ...config, cnpPriority: Math.min(7, Math.max(0, Number(e.target.value))) })
                     }
                   />
                 </div>

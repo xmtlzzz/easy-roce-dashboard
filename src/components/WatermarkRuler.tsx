@@ -117,13 +117,13 @@ export const WatermarkRuler: React.FC<WatermarkRulerProps> = ({
       accent: 'var(--sig-hdm)',
     },
     xoff: {
-      title: `有效 XOFF (N=${simConcurrency} 口并发) = ${formatKBInt(liveXoffBytes)} KB (排队 ${formatUs(liveXoffDelayUs)})`,
+      title: `有效 XOFF (N=${simConcurrency}  PG 并发) = ${formatKBInt(liveXoffBytes)} KB (排队 ${formatUs(liveXoffDelayUs)})`,
       formula:
         xoffMode === 'dynamic'
           ? `保底 ${formatKBInt(res.guaranteedBytes)}K + [ α(${alphaLabel}) / (1 + ${simConcurrency} × ${alphaLabel}) ] × 单池可用 ${(res.effectivePoolForXoffBytes / 1048576).toFixed(2)} MB`
           : `静态固定触发门限 = ${formatKBInt(liveXoffBytes)} KB`,
       summary: isEcnBypassed
-        ? `警告：在 ${simConcurrency} 口同时拥塞时，有效 XOFF 已跌穿 ECN Kmax (${formatKBInt(res.ecnKmaxBytes)} KB)，ECN 失效！`
+        ? `警告：在 ${simConcurrency} 个 PG 同时拥塞时，有效 XOFF 已跌穿 ECN Kmax (${formatKBInt(res.ecnKmaxBytes)} KB)，请核对入口和出口占用。`
         : `位于 ECN Kmax 之后，仍保留 ${liveBrakeKB} KB DCQCN 降速刹车距离。`,
       accent: 'var(--sig-xoff)',
     },
@@ -141,7 +141,7 @@ export const WatermarkRuler: React.FC<WatermarkRulerProps> = ({
     },
     voq: {
       title: `VOQ 单口片上 SRAM 低时延边界 ≈ ${formatKBInt(res.voqSramPerPortBoundaryBytes ?? 0)} KB`,
-      formula: `单口 SRAM 目标线 = (单 Pipe SRAM × 可用率 × 70%) / 典型并发口数，ECN 必须严控在此线以内`,
+      formula: `单口 SRAM 目标线 = (单 Pipe SRAM × 可用率 × 70%) / 典型并发 PG 数，ECN 必须严控在此线以内`,
       summary: `正常 AI 流量在片上 SRAM 内完成 ECN 调速保持微秒级低尾时延；仅极端长距/超强突发才溢入片外 HBM 防丢包。`,
       accent: 'var(--sig-voq)',
     },
@@ -165,7 +165,7 @@ export const WatermarkRuler: React.FC<WatermarkRulerProps> = ({
             </span>
           </div>
           <p className="text-[11.5px] text-[var(--ink-muted)] mt-0.5">
-            点击/悬停标尺各色块可透视计算公式；拖动下方「并发拥塞口数 N」实时观察动态 XOFF 收缩过程
+            点击/悬停标尺各色块可透视计算公式；拖动下方「并发拥塞 PG 数 N」实时观察动态 XOFF 收缩过程
           </p>
         </div>
 
@@ -205,21 +205,21 @@ export const WatermarkRuler: React.FC<WatermarkRulerProps> = ({
         <div className="mb-3 px-3 py-2 rounded-[5px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--ink-primary)] shrink-0">
             <Gauge className="w-3.5 h-3.5 text-[var(--accent)]" />
-            实时压测并发口数 N:
+            实时压测并发 PG 数 N:
             <span className="font-mono-num px-1.5 py-0.5 rounded bg-[var(--accent)] text-white text-[11.5px]">
-              {simConcurrency} 口
+              {simConcurrency} PG
             </span>
           </div>
           <div className="flex-1 min-w-[160px]">
             <input
               type="range"
               min={1}
-              max={Math.max(16, res.portsPerPipe)}
+              max={res.competingPgsPerPipe}
               step={1}
               className="bench-slider"
               value={simConcurrency}
               onChange={(e) => onChangeSimConcurrency(Number(e.target.value))}
-              aria-label="模拟单 MMU 池内同时拥塞的无损端口数"
+              aria-label="模拟单 MMU 池内同时拥塞的无损 PG 数"
             />
           </div>
           <div className="flex items-center gap-3 text-[11.5px] font-mono-num shrink-0">

@@ -1,5 +1,6 @@
 import { calculateRocePlan, createDefaultConfig } from './calculator';
 import { formatKBInt } from './format';
+import { expandPorts } from './ports';
 import type { DiagnosticItem, LinkSpeedGbps, PlannerConfig, PortGroupInput } from './types';
 
 export interface ParsedInterfacePfc {
@@ -8,12 +9,16 @@ export interface ParsedInterfacePfc {
   ethTrunk?: string;
   description?: string;
   pfcEnabled: boolean;
+  pfcProfile?: string;
+  activePriorities: number[];
   hasLossyQueue0Cap: boolean;
   hasDrr: boolean;
   hasEcnDropProfile: boolean;
   isPeerLinkMember: boolean;
   queues: {
     queueId: number;
+    ecnEnabled?: boolean;
+    wredProfile?: string;
     guaranteedKB?: number;
     xoffMode?: 'dynamic' | 'static';
     xoffValue?: number;
@@ -39,6 +44,7 @@ export interface ConfigAuditResult {
   summary: {
     pfcPortCount: number;
     totalQueueInstances: number;
+    missingHeadroom: number;
     nominalHeadroomMB: number;
     poolOversubscription: number | null;
     simulated48PortHeadroomMB: number | null;
@@ -197,7 +203,12 @@ export function auditHuaweiConfig(
   let sysname = '未识别设备';
   let softwareVersion = '未知版本';
   let explicitModel = '';
-  const globalPriorities: number[] = [];
+  const profilePriorities = new Map<string, number[]>();
+  let pfcName = 'default';
+  let dropName = '';
+  const thresholdProfiles = new Set<string>();
+  const poolSizes = new Map<string, number>();
+  const unreadRanges: string[] = [];
   const turnOffThresholds: Record<number, number> = {};
   let dscpMappingEnabled = false;
   let headroomPoolMB: number | null = null;
@@ -207,18 +218,11 @@ export function auditHuaweiConfig(
   let peerLinkTrunk: string | null = null;
 
   const trunkDescriptions: Record<string, string> = {};
-  const interfaces: ParsedInterfacePfc[] = [];
+  const byName = new Map<string, ParsedInterfacePfc>();
 
   let currentBlock: 'none' | 'dcb_pfc' | 'interface' | 'drop_profile' = 'none';
   let currentTrunkId: string | null = null;
-  let currentIf: ParsedInterfacePfc | null = null;
-
-  const flushInterface = () => {
-    if (currentIf) {
-      interfaces.push(currentIf);
-      currentIf = null;
-    }
-  };
+  let currentIfs: ParsedInterfacePfc[] = [];
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
@@ -241,8 +245,8 @@ export function auditHuaweiConfig(
       continue;
     }
 
-    if (trimmed === '#' || trimmed === 'return') {
-      flushInterface();
+    if (trimmed === '#' || /^(?:quit|return)$/i.test(trimmed)) {
+      currentIfs = [];
       currentBlock = 'none';
       currentTrunkId = null;
       continue;
@@ -257,6 +261,7 @@ export function auditHuaweiConfig(
     if (poolMatch) {
       const val = parseFloat(poolMatch[1]);
       headroomPoolMB = poolMatch[2].toLowerCase() === 'mbytes' ? val : val / 1024;
+      poolSizes.set(trimmed.match(/\bslot\s+(\d+)/i)?.[1] ?? '', headroomPoolMB);
       continue;
     }
 
@@ -266,15 +271,19 @@ export function auditHuaweiConfig(
       continue;
     }
 
-    if (trimmed === 'dcb pfc') {
-      flushInterface();
+    const pfcBlock = trimmed.match(/^dcb pfc(?:\s+([\w.-]+))?$/i);
+    if (pfcBlock && pfcBlock[1]?.toLowerCase() !== 'enable') {
+      pfcName = pfcBlock[1] ?? 'default';
+      if (!profilePriorities.has(pfcName)) profilePriorities.set(pfcName, []);
+      currentIfs = [];
       currentBlock = 'dcb_pfc';
       continue;
     }
 
     const dropMatch = trimmed.match(/^drop-profile\s+(\S+)/i);
     if (dropMatch) {
-      flushInterface();
+      currentIfs = [];
+      dropName = dropMatch[1];
       currentBlock = 'drop_profile';
       if (dropMatch[1].toLowerCase() !== 'default') {
         customDropProfiles.push(dropMatch[1]);
@@ -282,30 +291,32 @@ export function auditHuaweiConfig(
       continue;
     }
 
-    const ifMatch = trimmed.match(/^interface\s+(\S+)/i);
+    if (currentBlock === 'drop_profile') {
+      const curve = trimmed.match(/^color green (?:buffer-size )?low-limit (\d+) high-limit (\d+) discard-percentage (\d+)/i);
+      if (curve && Number(curve[1]) < Number(curve[2]) && Number(curve[3]) > 0 && Number(curve[3]) <= 100)
+        thresholdProfiles.add(dropName);
+    }
+    const ifMatch = trimmed.match(/^interface\s+(?:(range)\s+)?(.+)$/i);
     if (ifMatch) {
-      flushInterface();
-      const ifName = ifMatch[1];
-      if (/^Eth-Trunk(\d+)/i.test(ifName)) {
-        currentBlock = 'interface';
-        currentTrunkId = ifName.match(/^Eth-Trunk(\d+)/i)![1];
-        currentIf = null;
-      } else if (/^(?:25GE|50GE|100GE|200GE|400GE|800GE)/i.test(ifName)) {
-        currentBlock = 'interface';
-        currentTrunkId = null;
-        currentIf = {
-          name: ifName,
-          speedGbps: parseSpeedFromInterfaceName(ifName),
-          pfcEnabled: false,
-          hasLossyQueue0Cap: false,
-          hasDrr: false,
-          hasEcnDropProfile: false,
-          isPeerLinkMember: false,
-          queues: [],
-        };
-      } else {
-        currentBlock = 'none';
-        currentTrunkId = null;
+      currentTrunkId = null;
+      currentIfs = [];
+      const trunk = ifMatch[2].match(/^Eth-Trunk\s*(\d+)$/i);
+      currentBlock = 'interface';
+      if (trunk) currentTrunkId = trunk[1];
+      else {
+        const names = expandPorts('huawei_ce', ifMatch[2]);
+        if (ifMatch[1] && !names.length) unreadRanges.push(ifMatch[2]);
+        for (const name of names) {
+          const key = name.toUpperCase();
+          let iface = byName.get(key);
+          if (!iface) {
+            iface = { name: key, speedGbps: parseSpeedFromInterfaceName(name), pfcEnabled: false,
+              activePriorities: [], hasLossyQueue0Cap: false, hasDrr: false,
+              hasEcnDropProfile: false, isPeerLinkMember: false, queues: [] };
+            byName.set(key, iface);
+          }
+          currentIfs.push(iface);
+        }
       }
       continue;
     }
@@ -317,11 +328,13 @@ export function auditHuaweiConfig(
         turnOffThresholds[parseInt(turnOffMatch[1], 10)] = parseInt(turnOffMatch[2], 10);
         continue;
       }
-      const prioListMatch = trimmed.match(/^priority\s+([\d\s]+)$/i);
-      if (prioListMatch) {
-        for (const tok of prioListMatch[1].trim().split(/\s+/)) {
-          const p = parseInt(tok, 10);
-          if (!Number.isNaN(p) && !globalPriorities.includes(p)) globalPriorities.push(p);
+      const prioList = trimmed.match(/^priority\s+([0-7](?:\s+(?:to\s+)?[0-7])*)$/i);
+      if (prioList) {
+        const ids = profilePriorities.get(pfcName)!;
+        for (const range of prioList[1].matchAll(/([0-7])(?:\s+to\s+([0-7]))?/gi)) {
+          for (let p = Number(range[1]); p <= Number(range[2] ?? range[1]); p++) {
+            if (!ids.includes(p)) ids.push(p);
+          }
         }
       }
       continue;
@@ -338,7 +351,8 @@ export function auditHuaweiConfig(
       continue;
     }
 
-    if (currentBlock === 'interface' && currentIf) {
+    if (currentBlock !== 'interface') continue;
+    for (const currentIf of currentIfs) {
       if (trimmed.startsWith('description ')) {
         currentIf.description = trimmed.replace(/^description\s+/i, '').trim();
       }
@@ -346,8 +360,10 @@ export function auditHuaweiConfig(
       if (etMatch) {
         currentIf.ethTrunk = etMatch[1];
       }
-      if (/^dcb pfc enable/i.test(trimmed)) {
+      const enable = trimmed.match(/^dcb pfc enable(?:\s+(?!mode\b)([\w.-]+))?(?:\s+mode\s+\w+)?$/i);
+      if (enable) {
         currentIf.pfcEnabled = true;
+        currentIf.pfcProfile = enable[1] ?? 'default';
       }
       if (/^qos buffer queue 0 shared-threshold dynamic/i.test(trimmed)) {
         currentIf.hasLossyQueue0Cap = true;
@@ -355,19 +371,18 @@ export function auditHuaweiConfig(
       if (/^qos drr\s+/i.test(trimmed)) {
         currentIf.hasDrr = true;
       }
-      if (/drop-profile\s+(?!default\b)\S+/i.test(trimmed) || /\becn\b/i.test(trimmed)) {
-        currentIf.hasEcnDropProfile = true;
-      }
-
-      const bufMatch = trimmed.match(/^dcb pfc buffer\s+(\d+)\s+(.+)$/i);
-      if (bufMatch) {
-        const qid = parseInt(bufMatch[1], 10);
-        const rest = bufMatch[2];
-        let qEntry = currentIf.queues.find((q) => q.queueId === qid);
-        if (!qEntry) {
-          qEntry = { queueId: qid };
-          currentIf.queues.push(qEntry);
-        }
+      const ecn = trimmed.match(/^qos queue ([0-7]) ecn$/i);
+      const wred = trimmed.match(/^qos queue ([0-7]) wred (\S+)$/i);
+      const buffer = trimmed.match(/^dcb pfc buffer ([0-7]) (.+)$/i);
+      const match = buffer || ecn || wred;
+      if (match) {
+        const qid = Number(match[1]);
+        let qEntry = currentIf.queues.find(q => q.queueId === qid);
+        if (!qEntry) { qEntry = { queueId: qid }; currentIf.queues.push(qEntry); }
+        if (ecn) qEntry.ecnEnabled = true;
+        if (wred) qEntry.wredProfile = wred[2];
+        if (!buffer) continue;
+        const rest = buffer[2];
         const guarM = rest.match(/guaranteed\s+(\d+)\s*kbytes/i);
         if (guarM) qEntry.guaranteedKB = parseInt(guarM[1], 10);
 
@@ -389,7 +404,7 @@ export function auditHuaweiConfig(
       }
     }
   }
-  flushInterface();
+  const interfaces = [...byName.values()];
 
   // Enrich interfaces with Eth-Trunk descriptions & Peer-Link marker
   for (const iface of interfaces) {
@@ -416,7 +431,21 @@ export function auditHuaweiConfig(
           ? 'CE6885L-48YS8CQ (推断)'
           : 'Huawei CloudEngine');
 
-  const pfcEnabledInterfaces = interfaces.filter((i) => i.pfcEnabled || i.queues.length > 0);
+  const pfcEnabledInterfaces = interfaces.filter(i => i.pfcEnabled);
+  for (const iface of pfcEnabledInterfaces) {
+    iface.activePriorities = profilePriorities.get(iface.pfcProfile ?? 'default')?.slice() ?? [];
+    iface.hasEcnDropProfile = iface.activePriorities.length > 0 && iface.activePriorities.every(p => {
+      const q = iface.queues.find(entry => entry.queueId === p);
+      return q?.ecnEnabled && q.wredProfile && thresholdProfiles.has(q.wredProfile);
+    });
+  }
+  const globalPriorities = [...new Set(Array.from(profilePriorities.values()).flat())].sort((a,b) => a-b);
+  const enabledSlots = new Set(pfcEnabledInterfaces.map(i => i.name.split('GE')[1].split('/')[0]));
+  // A device-wide sum cannot establish that each individual slot has enough headroom.
+  const poolScopeUnknown = enabledSlots.size > 1 || (poolSizes.size > 0 && !poolSizes.has('') && !poolSizes.has([...enabledSlots][0]));
+  if (enabledSlots.size === 1 && !poolScopeUnknown) headroomPoolMB = poolSizes.get([...enabledSlots][0]) ?? poolSizes.get('') ?? null;
+  if (poolScopeUnknown) headroomPoolMB = null;
+  let missingHeadroom = 0;
   let totalQueueInstances = 0;
   let nominalHeadroomKB = 0;
   let maxConfiguredHdrmKB = 0;
@@ -424,10 +453,9 @@ export function auditHuaweiConfig(
   let minConfiguredGuaranteedKB: number | null = null;
 
   for (const iface of pfcEnabledInterfaces) {
-    const qs: ParsedInterfacePfc['queues'] =
-      iface.queues.length > 0
-        ? iface.queues
-        : globalPriorities.map((q) => ({ queueId: q }));
+    const qs = iface.activePriorities.map(p => iface.queues.find(q => q.queueId === p) ?? {queueId: p} as ParsedInterfacePfc['queues'][number]);
+    if (!qs.length) missingHeadroom++;
+    missingHeadroom += qs.filter(q => q.hdrmKB === undefined).length;
     for (const q of qs) {
       totalQueueInstances += 1;
       if (q.hdrmKB !== undefined) {
@@ -451,30 +479,35 @@ export function auditHuaweiConfig(
 
   const nominalHeadroomMB = nominalHeadroomKB / 1024;
   const poolOversubscription =
-    headroomPoolMB && headroomPoolMB > 0 && nominalHeadroomMB > 0
+    !missingHeadroom && headroomPoolMB && headroomPoolMB > 0 && nominalHeadroomMB > 0
       ? nominalHeadroomMB / headroomPoolMB
       : null;
 
   const avgHdrmPerPortKB =
     pfcEnabledInterfaces.length > 0 ? nominalHeadroomKB / pfcEnabledInterfaces.length : 0;
   const simulated48PortHeadroomMB =
-    avgHdrmPerPortKB > 0 ? (avgHdrmPerPortKB * 48) / 1024 : null;
+    !missingHeadroom && avgHdrmPerPortKB > 0 ? (avgHdrmPerPortKB * 48) / 1024 : null;
 
   // Build Findings
   const findings: DiagnosticItem[] = [];
 
+  if (unreadRanges.length) findings.push({ id: 'audit-range-unknown', severity: 'warning', category: 'topology',
+    title: '部分接口范围无法识别', detail: unreadRanges.join(', '), fix: '使用逐接口展开的 display current-configuration 再核查。' });
   if (pfcEnabledInterfaces.length === 0) {
     findings.push({
       id: 'audit-no-pfc',
       severity: 'warning',
       category: 'topology',
       title: '未检测到任何开启 PFC 的物理接口',
-      detail: '配置文本中未识别到包含 dcb pfc enable 或 dcb pfc buffer 的接口段。',
+      detail: '未识别到物理接口下的 dcb pfc enable。只有缓冲参数的接口不计入启用数。',
       fix: '请确认已粘贴完整的华为 CloudEngine display current-configuration 内容。',
     });
   } else {
     // 1. Headroom Pool Budget Check
-    if (headroomPoolMB !== null) {
+    if (poolScopeUnknown || missingHeadroom || unreadRanges.length) {
+      findings.push({ id: 'audit-pool-incomplete', severity: 'warning', category: 'budget', title: 'Headroom 池预算待核实',
+        detail: '端口、单槽池范围或部分队列 hdrm 缺少证据。当前合计只包含已知值。', fix: '按槽位、接口与启用的优先级补齐实际池大小及队列 hdrm。' });
+    } else if (headroomPoolMB !== null) {
       if (nominalHeadroomMB > headroomPoolMB * 3) {
         findings.push({
           id: 'audit-pool-critical',
@@ -518,50 +551,31 @@ export function auditHuaweiConfig(
       });
     }
 
-    // 2. Compare configured hdrm vs physics requirement for primary speed
-    const primarySpeed = pfcEnabledInterfaces[0].speedGbps;
-    const probeCfg = createDefaultConfig(
-      inferredModel.includes('6885') ? 'huawei_ce6885l_48ys8cq' : 'huawei_ce9860_4c',
-    );
-    probeCfg.portGroups = [
-      {
-        id: 'probe',
-        name: '探针口',
-        role: 'leaf_downlink_nic',
-        portCount: pfcEnabledInterfaces.length,
-        speedGbps: primarySpeed,
-        mediaType: 'sr_dr_fr_dsp',
-        cableLengthM: assumedCableLengthM,
-        peerType: 'rnic',
-        mtuBytes: assumedMtuBytes,
-        losslessQueues: Math.max(1, globalPriorities.length),
-      },
-    ];
-    const probeRes = calculateRocePlan(probeCfg).portGroupResults[0];
-    const physHdrmKB = formatKBInt(probeRes.headroom.totalHeadroomBytes);
-    const phys64bKB =
-      probeRes.profileComparisons.find((c) => c.profileId === 'tester_64b')?.headroomKB ??
-      physHdrmKB * 2;
-
-    if (maxConfiguredHdrmKB > 0) {
-      if (maxConfiguredHdrmKB < physHdrmKB) {
-        findings.push({
-          id: 'audit-hdrm-low',
-          severity: 'error',
-          category: 'headroom',
-          title: `单口 hdrm (${maxConfiguredHdrmKB} KB) 低于物理在途需求 (${physHdrmKB} KB)`,
-          detail: `在 ${primarySpeed}G / ${assumedCableLengthM}m 光纤 / MTU ${assumedMtuBytes}B 条件下，PFC 触发后在途字节需要至少 ${physHdrmKB} KB，当前配置存在溢出丢包风险。`,
-          fix: `将单口 hdrm 上调至至少 ${physHdrmKB} KB（若需过 64B 仪表验收则需 ${phys64bKB} KB）。`,
-        });
-      } else if (maxConfiguredHdrmKB > phys64bKB * 2.5) {
-        findings.push({
-          id: 'audit-hdrm-overkill',
-          severity: 'info',
-          category: 'headroom',
-          title: `单口 hdrm (${maxConfiguredHdrmKB} KB) 显著高于 ${primarySpeed}G 物理需求（AI 训练仅需 ~${physHdrmKB} KB，64B 验收 ~${phys64bKB} KB）`,
-          detail: `当前端口数少时不会暴露问题，但若后续整机扩容端口数，过大的单口 hdrm 会迅速榨干 Headroom Pool。`,
-          fix: `端口扩密时可将 ${primarySpeed}G 口单队列 hdrm 收敛至 ${Math.max(physHdrmKB, 64)}–${Math.max(phys64bKB, 128)} KB，留出更多共享缓存给突发吸收。`,
-        });
+    // Compare each active PG with its own port speed and peer type.
+    const probeCfg = createDefaultConfig(inferredModel.includes('6885') ? 'huawei_ce6885l_48ys8cq' : 'huawei_ce9860_4c');
+    probeCfg.trafficProfile = targetScenario === 'storage' ? 'storage_conservative' : 'ai_training';
+    const needs = new Map<string, { train: number; small: number }>();
+    for (const iface of pfcEnabledInterfaces) {
+      const peerType = iface.isPeerLinkMember ? 'switch_asic' : targetScenario === 'storage' ? 'storage_node' : 'rnic';
+      const key = iface.speedGbps + '-' + peerType;
+      if (!needs.has(key)) {
+        probeCfg.portGroups = [{ ...probeCfg.portGroups[0], portCount: 1, speedGbps: iface.speedGbps,
+          cableLengthM: assumedCableLengthM, mtuBytes: assumedMtuBytes, mediaType: 'sr_dr_fr_dsp', peerType }];
+        const pg = calculateRocePlan(probeCfg).portGroupResults[0];
+        needs.set(key, {train: formatKBInt(pg.headroom.totalHeadroomBytes),
+          small: pg.profileComparisons.find(p => p.profileId === 'tester_64b')!.headroomKB});
+      }
+      const need = needs.get(key)!;
+      for (const q of iface.queues.filter(q => iface.activePriorities.includes(q.queueId))) {
+        if (q.hdrmKB === undefined) continue;
+        if (q.hdrmKB < need.train || q.hdrmKB > need.small * 2.5) {
+          const low = q.hdrmKB < need.train;
+          findings.push({ id: 'audit-hdrm-' + (low ? 'low-' : 'high-') + iface.name + '-' + q.queueId,
+            severity: low ? 'error' : 'info', category: 'headroom',
+            title: iface.name + ' 队列 ' + q.queueId + (low ? ' 的 hdrm 低于模型需求' : ' 的 hdrm 高于短包估算'),
+            detail: '配置 ' + q.hdrmKB + ' KiB，' + iface.speedGbps + 'G 场景估算 ' + need.train + ' KiB，64B 短包估算 ' + need.small + ' KiB。',
+            fix: '核对该端口线长、包长分布与实测缓存占用。' });
+        }
       }
     }
 
@@ -606,28 +620,22 @@ export function auditHuaweiConfig(
     }
 
     // 5. ECN Missing Check
-    const anyEcnBound = pfcEnabledInterfaces.some((i) => i.hasEcnDropProfile);
-    if (!anyEcnBound) {
-      findings.push({
-        id: 'audit-ecn-missing',
-        severity: targetScenario === 'ai_training' ? 'error' : 'warning',
-        category: 'ecn',
-        title: '无损接口未绑定 ECN / WRED 拥塞标记模板',
-        detail:
-          targetScenario === 'ai_training'
-            ? 'AI 智算 RoCEv2 训练网若只开 PFC 不开 ECN + DCQCN，微突发会直接撞上 XOFF 触发大面积队头阻塞（HoLB）与 PFC 风暴。'
-            : '分布式存储（如 EDS）有时仅靠 PFC 兜底，但开启 ECN 仍能显著降低尾部抖动与 PFC 触发频次。',
-        fix: `创建带 ecn 与瞬时权重（weight 0）的 drop-profile，并在无损接口下绑定 qos queue <p> drop-profile。`,
-      });
+    const missingEcn = pfcEnabledInterfaces.flatMap(iface => {
+      if (!iface.activePriorities.length) return [iface.name + '（优先级未知）'];
+      return iface.activePriorities.filter(p => {
+        const q = iface.queues.find(entry => entry.queueId === p);
+        return !(q?.ecnEnabled && q.wredProfile && thresholdProfiles.has(q.wredProfile));
+      }).map(p => iface.name + ' / 队列 ' + p);
+    });
+    if (missingEcn.length || unreadRanges.length) {
+      findings.push({ id: 'audit-ecn-missing', severity: targetScenario === 'ai_training' ? 'error' : 'warning',
+        category: 'ecn', title: '部分无损队列缺少可核对的 ECN 配置',
+        detail: [...missingEcn, ...unreadRanges].join('、'),
+        fix: '逐队列检查 qos queue <p> ecn、wred 绑定及所引用模板的绿色报文标记门限。' });
     } else {
-      findings.push({
-        id: 'audit-ecn-ok',
-        severity: 'pass',
-        category: 'ecn',
-        title: '检测到无损接口已绑定 ECN 拥塞标记模板',
-        detail: `已配置自定义模板：${customDropProfiles.join(', ') || '接口内已开启 ECN'}。`,
-        fix: '上机核对 ECN Kmax 严格低于多口并发衰减后的有效 XOFF，并确认 WRED 平滑权重为 0。',
-      });
+      findings.push({ id: 'audit-ecn-ok', severity: 'pass', category: 'ecn',
+        title: '已识别端口的无损队列均配置 ECN 与 WRED 门限', detail: '已核对配置文本中的优先级、队列和模板引用。',
+        fix: '通过设备读回门限与 ECN 计数核实实际效果。' });
     }
 
     // 6. DSCP mapping
@@ -636,7 +644,7 @@ export function auditHuaweiConfig(
         id: 'audit-dscp-ok',
         severity: 'pass',
         category: 'topology',
-        title: '已开启全局 dcb pfc dscp-mapping enable（三层 RoCEv2 就绪）',
+        title: '识别到 DSCP 分类开关',
         detail: '跨三层路由转发时可直接依据 IP 头 DSCP 识别无损优先级，避免依赖 802.1p VLAN Tag。',
         fix: '请同步确认服务器网卡侧也已配置 --trust=dscp 且 DSCP 值对齐。',
       });
@@ -652,7 +660,7 @@ export function auditHuaweiConfig(
     }
 
     // 7. Lossy Queue 0 Cap & DRR
-    const allHaveLossyCap = pfcEnabledInterfaces.every((i) => i.hasLossyQueue0Cap);
+    const allHaveLossyCap = pfcEnabledInterfaces.every((i) => i.hasLossyQueue0Cap && i.hasDrr);
     if (allHaveLossyCap) {
       findings.push({
         id: 'audit-lossy-cap-ok',
@@ -723,7 +731,7 @@ export function auditHuaweiConfig(
 
   // Construct a suggested PlannerConfig so user can 1-click import into Planner!
   let suggestedPlannerConfig: PlannerConfig | null = null;
-  if (pfcEnabledInterfaces.length > 0) {
+  if (pfcEnabledInterfaces.length > 0 && !unreadRanges.length && pfcEnabledInterfaces.every(i => i.activePriorities.length)) {
     const baseCfg = createDefaultConfig(
       inferredModel.includes('6885')
         ? 'huawei_ce6885l_48ys8cq'
@@ -734,59 +742,26 @@ export function auditHuaweiConfig(
     baseCfg.topologyMode = hasMlag ? 'mlag_access' : 'l3_clos';
     baseCfg.trafficProfile =
       targetScenario === 'storage' ? 'storage_conservative' : 'ai_training';
-    if (globalPriorities.length > 0) {
-      baseCfg.losslessPriorities = [...globalPriorities];
-    }
-
-    // Group PFC interfaces by speed
-    const bySpeed = new Map<LinkSpeedGbps, ParsedInterfacePfc[]>();
-    for (const iface of pfcEnabledInterfaces) {
-      const list = bySpeed.get(iface.speedGbps) ?? [];
-      list.push(iface);
-      bySpeed.set(iface.speedGbps, list);
-    }
-
+    baseCfg.losslessPriorities = [...new Set(pfcEnabledInterfaces.flatMap(i => i.activePriorities))].sort((a,b) => a-b);
     const groups: PortGroupInput[] = [];
-    let idx = 1;
-    for (const [speed, list] of bySpeed.entries()) {
-      const maxQs = Math.max(1, ...list.map((i) => Math.max(1, i.queues.length)));
+    const byRole = new Map<string, ParsedInterfacePfc[]>();
+    for (const iface of pfcEnabledInterfaces) {
+      const key = [iface.speedGbps, iface.isPeerLinkMember, [...iface.activePriorities].sort().join(',')].join('/');
+      if (!byRole.has(key)) byRole.set(key, []);
+      byRole.get(key)!.push(iface);
+    }
+    for (const list of byRole.values()) {
+      const first = list[0];
+      const peer = first.isPeerLinkMember;
       groups.push({
-        id: `audit-pg-${idx++}`,
-        name: `导入自 ${sysname} (${speed}GE 组)`,
-        role: targetScenario === 'storage' ? 'storage_internal' : 'leaf_downlink_nic',
-        portCount: list.length,
-        speedGbps: speed,
-        mediaType: 'sr_dr_fr_dsp',
-        cableLengthM: assumedCableLengthM,
-        peerType: targetScenario === 'storage' ? 'storage_node' : 'rnic',
-        mtuBytes: assumedMtuBytes,
-        losslessQueues: maxQs,
-        interfaceRange:
-          list.length === 1 ? list[0].name : `${list[0].name} to ${list[list.length - 1].name}`,
+        id: 'audit-pg-' + (groups.length + 1), name: (peer ? 'M-LAG Peer-Link' : sysname) + ' (' + first.speedGbps + 'GE)',
+        role: peer ? 'mlag_peerlink' : targetScenario === 'storage' ? 'storage_internal' : 'leaf_downlink_nic',
+        portCount: list.length, speedGbps: first.speedGbps, mediaType: 'sr_dr_fr_dsp', cableLengthM: assumedCableLengthM,
+        peerType: peer ? 'switch_asic' : targetScenario === 'storage' ? 'storage_node' : 'rnic', mtuBytes: assumedMtuBytes,
+        losslessQueues: first.activePriorities.length, losslessPriorities: [...first.activePriorities],
+        interfaceRange: list.map(i => i.name).join(','),
       });
     }
-
-    // Also include Peer-Link if present
-    const peerMembers = interfaces.filter((i) => i.isPeerLinkMember);
-    if (peerMembers.length > 0) {
-      groups.push({
-        id: `audit-pg-${idx++}`,
-        name: `M-LAG Peer-Link (${peerMembers[0].speedGbps}GE)`,
-        role: 'mlag_peerlink',
-        portCount: peerMembers.length,
-        speedGbps: peerMembers[0].speedGbps,
-        mediaType: 'dac',
-        cableLengthM: 3,
-        peerType: 'switch_asic',
-        mtuBytes: assumedMtuBytes,
-        losslessQueues: Math.max(1, globalPriorities.length),
-        interfaceRange:
-          peerMembers.length === 1
-            ? peerMembers[0].name
-            : `${peerMembers[0].name} to ${peerMembers[peerMembers.length - 1].name}`,
-      });
-    }
-
     baseCfg.portGroups = groups;
     suggestedPlannerConfig = baseCfg;
   }
@@ -808,6 +783,7 @@ export function auditHuaweiConfig(
     summary: {
       pfcPortCount: pfcEnabledInterfaces.length,
       totalQueueInstances,
+      missingHeadroom,
       nominalHeadroomMB,
       poolOversubscription,
       simulated48PortHeadroomMB,

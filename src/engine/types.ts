@@ -48,8 +48,14 @@ export interface PortGroupInput {
   peerType: PeerType;
   mtuBytes: number;
   losslessQueues: number;
-  /** Optional interface prefix for CLI generation, e.g. 25GE1/0/ or 400GE1/0/ */
+  /** Exact priorities from an audited named PFC profile. */
+  losslessPriorities?: number[];
+  /** Ports on the preset's native NOS. Preserve imported port identities. */
   interfaceRange?: string;
+  /** Explicit port assignments when exporting the same plan to another NOS. */
+  vendorInterfaces?: Partial<Record<VendorId, string>>;
+  /** Used by the Mellanox dedicated headroom calculation for 8-lane ports. */
+  lanes?: number;
 }
 
 export interface DevicePreset {
@@ -208,6 +214,7 @@ export interface PortGroupResult {
   typicalConcurrency: number;
   /** Maximum lossless ports competing in one MMU pipe */
   portsPerPipe: number;
+  competingPgsPerPipe: number;
   /** Effective shared pool size for this pipe (for live concurrency scrubbing) */
   effectivePoolForXoffBytes: number;
   /** Recommended PFC watchdog timers */

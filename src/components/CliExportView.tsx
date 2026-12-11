@@ -11,6 +11,7 @@ import {
 import { generateVendorCli } from '../engine/cliGenerator';
 import { exportCsvTable, exportMarkdownReport, triggerDownload } from '../engine/exporter';
 import { VENDOR_LABELS } from '../engine/presets';
+import { portExamples, portText } from '../engine/ports';
 import type { CalculationResult, PlannerConfig, VendorId } from '../engine/types';
 
 interface CliExportViewProps {
@@ -18,6 +19,7 @@ interface CliExportViewProps {
   result: CalculationResult;
   vendor: VendorId;
   onChangeVendor: (v: VendorId) => void;
+  onChangeConfig: (config: PlannerConfig) => void;
 }
 
 const VENDORS: VendorId[] = [
@@ -35,6 +37,7 @@ export const CliExportView: React.FC<CliExportViewProps> = ({
   result,
   vendor,
   onChangeVendor,
+  onChangeConfig,
 }) => {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const cli = generateVendorCli(vendor, config, result);
@@ -105,6 +108,32 @@ export const CliExportView: React.FC<CliExportViewProps> = ({
         })}
       </div>
 
+      <fieldset className="panel p-4 grid gap-2">
+        <legend className="text-[13px] font-semibold">目标接口 · {VENDOR_LABELS[vendor]}</legend>
+        {config.portGroups.map(group => (
+          <div key={group.id} className="flex flex-wrap items-end gap-2">
+            <label className="flex-1 min-w-48 text-xs">{group.name}（{group.portCount} 口）
+              <input className="field-input font-mono-num w-full" value={portText(config, group, vendor)}
+                placeholder={portExamples[vendor]}
+                onChange={e => onChangeConfig({...config, portGroups: config.portGroups.map(g => g.id !== group.id ? g :
+                  {...g, vendorInterfaces: {...g.vendorInterfaces, [vendor]: e.target.value}})})} />
+            </label>
+            {vendor === 'sonic_mlnx' && (config.headroomPoolMode === 'dedicated' || !result.silicon.supportsShp) && (
+              <label className="text-xs">每口 lanes
+                <select className="field-input" value={group.lanes ?? ''} onChange={e => onChangeConfig({
+                  ...config, portGroups: config.portGroups.map(g => g.id === group.id ? {...g, lanes: Number(e.target.value) || undefined} : g),
+                })}>
+                  <option value="">选择</option>{[1, 2, 4, 8].map(n => <option key={n} value={n}>{n}</option>)}
+                </select>
+              </label>
+            )}
+          </div>
+        ))}
+      </fieldset>
+      {cli.problems.length > 0 && <div className="panel p-4" role="alert">
+        <strong>请更正以下项目后生成配置</strong>
+        <ul className="list-disc pl-5">{cli.problems.map(problem => <li key={problem}>{problem}</li>)}</ul>
+      </div>}
       {cli.dialectWarning && (
         <div className="px-3.5 py-2.5 rounded-[5px] border border-[var(--sig-ecn)]/40 bg-[var(--sig-ecn-soft)] text-[12px] text-[var(--ink-primary)] flex items-start gap-2">
           <AlertTriangle className="w-4 h-4 text-[var(--sig-ecn)] shrink-0 mt-0.5" />
@@ -123,13 +152,12 @@ export const CliExportView: React.FC<CliExportViewProps> = ({
             <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
               {cli.filename}
             </span>
-            <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--sig-pass-soft)] text-[var(--sig-pass)] font-medium">
-              {cli.verificationSource}
-            </span>
+            <a href={cli.referenceUrl} target="_blank" rel="noreferrer" className="text-[11px] text-[var(--accent)] underline">{cli.verificationSource}</a>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
+              disabled={!cli.configText}
               onClick={() => copyText('main', cli.configText)}
               className="btn-secondary !py-1 !px-2.5 text-[11.5px]"
             >
@@ -147,7 +175,8 @@ export const CliExportView: React.FC<CliExportViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => triggerDownload(cli.filename, cli.configText)}
+              disabled={!cli.configText}
+              onClick={() => triggerDownload(cli.filename, cli.configText, cli.language === 'json' ? 'application/json' : undefined)}
               className="btn-secondary !py-1 !px-2.5 text-[11.5px]"
             >
               <Download className="w-3.5 h-3.5" />
@@ -168,7 +197,7 @@ export const CliExportView: React.FC<CliExportViewProps> = ({
         <div className="panel overflow-hidden">
           <div className="px-3.5 py-2 bg-[var(--bg-elevated)] border-b border-[var(--border-hairline)] flex items-center justify-between">
             <span className="text-[12px] font-semibold text-[var(--ink-primary)]">
-              上机核验与排错命令（刷完必查）
+              上机核验与排错命令
             </span>
             <button
               type="button"
@@ -193,6 +222,7 @@ export const CliExportView: React.FC<CliExportViewProps> = ({
             </span>
             <button
               type="button"
+              disabled={!cli.rnicChecklist}
               onClick={() => copyText('rnic', cli.rnicChecklist)}
               className="btn-secondary !py-0.5 !px-2 text-[11px]"
             >

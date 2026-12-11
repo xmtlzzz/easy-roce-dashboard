@@ -205,7 +205,7 @@ export const ConfigAuditorView: React.FC<ConfigAuditorViewProps> = ({
             <div className="panel-elevated p-2.5">
               <div className="text-[10.5px] text-[var(--ink-muted)]">名义 Headroom / 池上限</div>
               <div className="font-mono-num text-[16px] font-semibold text-[var(--sig-hdm)] mt-0.5">
-                {audit.summary.nominalHeadroomMB.toFixed(1)} /{' '}
+                {audit.summary.missingHeadroom > 0 ? '≥' : ''}{audit.summary.nominalHeadroomMB.toFixed(1)} /{' '}
                 {audit.headroomPoolMB !== null ? `${audit.headroomPoolMB} MB` : '默认'}
               </div>
             </div>

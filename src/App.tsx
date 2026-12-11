@@ -176,7 +176,7 @@ export function App() {
     result.portGroupResults[0];
 
   // Keep simulated concurrency within valid bounds when switching devices/port counts
-  const maxProbeN = Math.max(16, activeRes.portsPerPipe);
+  const maxProbeN = activeRes.competingPgsPerPipe;
   const effectiveSimN = Math.max(1, Math.min(maxProbeN, simConcurrency));
 
   const handleSelectDevice = (deviceId: string) => {
@@ -525,6 +525,7 @@ export function App() {
             result={result}
             vendor={vendor}
             onChangeVendor={setVendor}
+            onChangeConfig={next => { setConfig(next); setActiveScenarioId(''); }}
           />
         )}
 

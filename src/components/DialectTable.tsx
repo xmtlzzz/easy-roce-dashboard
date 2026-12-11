@@ -65,10 +65,10 @@ export const DialectTable: React.FC<DialectTableProps> = ({ config, result, acti
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
           <div>
             <h3 className="text-[13px] font-semibold text-[var(--ink-primary)]">
-              多厂商参数口径对照矩阵（消灭“同名不同义”坑）
+              多厂商水线参数对照
             </h3>
             <p className="text-[11.5px] text-[var(--ink-muted)]">
-              将同一套物理计算结果（Cell = {c}B）无歧义映射到各大厂商真实配置字段
+              基于 {c} B Cell 的估算值，硬件单位和生效范围以目标平台为准
             </p>
           </div>
           <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-[var(--sig-ecn-soft)] text-[var(--sig-ecn)] font-medium">
@@ -103,7 +103,7 @@ export const DialectTable: React.FC<DialectTableProps> = ({ config, result, acti
                 <td className="py-2 px-3">min {formatKBInt(activeRes.guaranteedBytes)} KB</td>
                 <td className="py-2 px-3">size: {d.sonicBcmSizeBytes}</td>
                 <td className="py-2 pl-3">
-                  size: {d.sonicMlnxSizeBytes} <span className="text-[var(--ink-muted)]">(xon+xoff)</span>
+                  size: {d.sonicMlnxSizeBytes} <span className="text-[var(--ink-muted)]">{config.headroomPoolMode === 'shared_shp' && result.silicon.supportsShp ? '共享池 · xon' : '独占 · 含 lane 补偿'}</span>
                 </td>
               </tr>
               <tr>
@@ -120,9 +120,8 @@ export const DialectTable: React.FC<DialectTableProps> = ({ config, result, acti
                     ? `xoff dynamic ${d.huaweiDynamicIndex}`
                     : `xoff static ${formatKBInt(activeRes.xoffTypicalBytes)} kbytes`}
                 </td>
-                <td className="py-2 px-3">alpha {result.alphaLabel}</td>
-                <td className="py-2 px-3">dynamic_th: {d.sonicDynamicTh}</td>
-                <td className="py-2 pl-3">dynamic_th: {d.sonicDynamicTh}</td>
+                <td className="py-2 px-3">{config.xoffMode === 'dynamic' ? 'α ' + result.alphaLabel : '静态门限'}</td>
+                {[d.sonicBcmSizeBytes, d.sonicMlnxSizeBytes].map((reserved, i) => <td key={i} className="py-2 px-3">{config.xoffMode === 'dynamic' ? 'dynamic_th: ' + d.sonicDynamicTh : 'static_th: ' + (activeRes.xoffTypicalBytes >= reserved ? activeRes.xoffTypicalBytes - reserved : '超出可配置范围')}</td>)}
               </tr>
               <tr>
                 <td className="py-2 pr-3 font-sans font-medium text-[var(--ink-primary)]">
@@ -136,13 +135,13 @@ export const DialectTable: React.FC<DialectTableProps> = ({ config, result, acti
                   hdrm {formatKBInt(activeRes.headroom.totalHeadroomBytes)} kbytes
                 </td>
                 <td className="py-2 px-3">
-                  headroom {formatKBInt(d.h3cHeadroomBytes)} kbytes
+                  Headroom {activeRes.headroom.totalHeadroomCells} cells
                 </td>
                 <td className="py-2 px-3 font-semibold text-[var(--sig-ecn)]">
                   xoff: {d.sonicXoffBytes}
                 </td>
                 <td className="py-2 pl-3 font-semibold text-[var(--sig-ecn)]">
-                  xoff: {d.sonicXoffBytes}
+                  xoff: {Math.ceil(d.sonicXoffBytes / 1024) * 1024}
                 </td>
               </tr>
               <tr>
@@ -161,7 +160,7 @@ export const DialectTable: React.FC<DialectTableProps> = ({ config, result, acti
                 <td className="py-2 px-3">
                   xon: {d.sonicXonBytes} / off: {d.sonicXonOffsetBytes}
                 </td>
-                <td className="py-2 pl-3">xon: {d.sonicXonBytes}</td>
+                <td className="py-2 pl-3">xon: {Math.ceil(d.sonicXonBytes / 1024) * 1024}</td>
               </tr>
               <tr>
                 <td className="py-2 pr-3 font-sans font-medium text-[var(--ink-primary)]">
@@ -172,10 +171,10 @@ export const DialectTable: React.FC<DialectTableProps> = ({ config, result, acti
                   {activeRes.ecnPmaxPercent}%)
                 </td>
                 <td className="py-2 px-3">
-                  lower {formatKBInt(activeRes.ecnKminBytes)} upper {formatKBInt(activeRes.ecnKmaxBytes)}
+                  {activeRes.ecnKminBytes} / {activeRes.ecnKmaxBytes} B（参考）
                 </td>
                 <td className="py-2 px-3">
-                  low {formatKBInt(activeRes.ecnKminBytes)} high {formatKBInt(activeRes.ecnKmaxBytes)}
+                  {Math.ceil(activeRes.ecnKminBytes / c)} / {Math.ceil(activeRes.ecnKmaxBytes / c)} cells
                 </td>
                 <td className="py-2 px-3">
                   {activeRes.ecnKminBytes} / {activeRes.ecnKmaxBytes} B
@@ -194,17 +193,17 @@ export const DialectTable: React.FC<DialectTableProps> = ({ config, result, acti
         <div>
           <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-[var(--ink-primary)] mb-2">
             <ShieldCheck className="w-4 h-4 text-[var(--sig-pass)]" />
-            端网协同队列映射（防止流量错进队列 0 与 CNP 死锁）
+            规划的端网优先级映射
           </div>
           <div className="space-y-1.5 text-[12px]">
             <div className="panel-elevated px-2.5 py-1.5 flex items-center justify-between font-mono-num">
               <span className="font-sans text-[var(--ink-secondary)]">普通业务 / 控制面</span>
-              <span>DSCP 0 → Priority 0 · <strong className="text-[var(--ink-muted)]">压低 dyn 1 · 无 PFC</strong></span>
+              <span>按目标设备已有 QoS 策略核对</span>
             </div>
             <div className="panel-elevated px-2.5 py-1.5 flex items-center justify-between font-mono-num">
               <span className="font-sans font-medium text-[var(--accent)]">RoCEv2 无损数据流</span>
               <span>
-                DSCP {config.roceDscp} → Priority {config.losslessPriorities.join('/')} ·{' '}
+                DSCP {config.roceDscp} → Priority {Math.min(...config.losslessPriorities)} ·{' '}
                 <strong className="text-[var(--sig-hdm)]">开启 PFC + ECN</strong>
               </span>
             </div>
