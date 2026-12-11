@@ -1,4 +1,5 @@
 import { bytesToCells, ceilToCell } from './format';
+import { resolveGroupPorts } from './ports';
 import {
   DEVICE_PRESETS,
   MEDIA_PRESETS,
@@ -319,12 +320,42 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
   };
 
   // Pass 2: compute per-group XOFF, XON, ECN, decay curves, watchdog, dialects
-  const portsPerPipe = Math.max(1, Math.ceil(totalLosslessPorts / silicon.mmuPipes));
-  const typicalConcurrency = Math.min(portsPerPipe, Math.max(2, Math.min(8, Math.ceil(portsPerPipe / 2))));
+  // S9825-64D ports 1–32 and 33–64 belong to independent ingress ITMs.
+  const useS9825Map = config.deviceId === 'h3c_s9825_64d' && silicon.mmuPipes === 2;
+  const itmForGroup = new Map<string, number[]>();
+  const itms = Array.from({ length: 2 }, () => ({
+    ports: 0, pgs: 0, remaining: perPipeSramBytes * silicon.usableRatio,
+  }));
+  if (useS9825Map) {
+    for (const { group, guaranteedBytes, headroom } of precomputed) {
+      const ports = resolveGroupPorts(config, group, 'h3c');
+      const numbers = ports.map(p => Number(p.match(/^FourHundredGigE1\/0\/(\d+)$/i)?.[1]));
+      if (numbers.length !== group.portCount || numbers.some(n => !Number.isInteger(n) || n < 1 || n > 64)) continue;
+      const usedItms = new Set<number>();
+      for (const n of numbers) {
+        const index = n <= 32 ? 0 : 1;
+        const itm = itms[index];
+        usedItms.add(index);
+        itm.ports++;
+        itm.pgs += group.losslessQueues;
+        itm.remaining -= ceilToCell(4096, silicon.cellSizeBytes) + group.losslessQueues *
+          (guaranteedBytes + headroom.totalHeadroomBytes / effectiveOversubscription);
+      }
+      itmForGroup.set(group.id, [...usedItms]);
+    }
+  }
+  const exactItms = useS9825Map && itmForGroup.size === precomputed.length;
   const ecnTargets = getEcnDelayTargets(config.ecnStyle);
 
   const portGroupResults: PortGroupResult[] = precomputed.map(
     ({ group, guaranteedBytes, headroom, profileComparisons }) => {
+      const groupItms = exactItms ? itmForGroup.get(group.id)!.map(i => itms[i]) : [];
+      const portsPerPipe = exactItms ? Math.max(...groupItms.map(i => i.ports))
+        : Math.max(1, Math.ceil(totalLosslessPorts / silicon.mmuPipes));
+      const competingPgsPerPipe = exactItms ? Math.max(...groupItms.map(i => i.pgs))
+        : Math.max(1, Math.ceil(totalLogicalQueues / silicon.mmuPipes));
+      const typicalConcurrency = Math.min(8, Math.ceil(competingPgsPerPipe / 2));
+      const groupSharedBytes = exactItms ? Math.max(0, Math.min(...groupItms.map(i => i.remaining))) : perPipeRemainingSharedBytes;
       const lineRateBPerNs = group.speedGbps / 8;
       const lineRateBPerUs = lineRateBPerNs * 1000;
 
@@ -356,7 +387,7 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
           : undefined;
 
       // Effective shared pool that this port draws from for XOFF
-      let effectivePoolForXoff = perPipeRemainingSharedBytes;
+      let effectivePoolForXoff = groupSharedBytes;
       if (silicon.architecture === 'voq_deep' && voqBudget) {
         // In VOQ deep-buffer, XOFF is backed by HBM quota targeted at ~200-500us burst absorption per port
         const voqTargetBurstPool = lineRateBPerUs * 600 * Math.max(2, typicalConcurrency * 0.5);
@@ -389,7 +420,7 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
       if (config.xoffMode === 'dynamic') {
         xoffSinglePortBytes = calcDynamicXoffAtN(1);
         xoffTypicalBytes = calcDynamicXoffAtN(typicalConcurrency);
-        xoffAllPortsBytes = calcDynamicXoffAtN(portsPerPipe);
+        xoffAllPortsBytes = calcDynamicXoffAtN(competingPgsPerPipe);
       } else {
         const autoStatic = ceilToCell(
           Math.max(
@@ -399,8 +430,8 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
           silicon.cellSizeBytes,
         );
         const cappedAutoStatic =
-          silicon.architecture === 'shared_mmu' && perPipeRemainingSharedBytes > 0
-            ? Math.min(autoStatic, ceilToCell(perPipeRemainingSharedBytes * 0.4, silicon.cellSizeBytes))
+          silicon.architecture === 'shared_mmu' && groupSharedBytes > 0
+            ? Math.min(autoStatic, ceilToCell(groupSharedBytes * 0.4, silicon.cellSizeBytes))
             : autoStatic;
         const chosenStatic =
           config.staticXoffKB > 0
@@ -462,13 +493,13 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
       const brakeDistanceBytes = Math.max(0, xoffTypicalBytes - ecnKminBytes);
       const singlePortRttBurstBytes = lineRateBPerUs * config.fabricRttUs;
       const incastRttBurstBytes =
-        lineRateBPerUs * Math.max(1, config.incastFanIn - 1) * config.fabricRttUs;
+        lineRateBPerUs * Math.max(0, config.incastFanIn - 1) * config.fabricRttUs;
 
       // Build dynamic decay curve
       const sampleNs = Array.from(
         new Set(
-          [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, portsPerPipe]
-            .filter((n) => n >= 1 && n <= Math.max(portsPerPipe, 16))
+          [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, competingPgsPerPipe]
+            .filter((n) => n >= 1 && n <= competingPgsPerPipe)
             .sort((a, b) => a - b),
         ),
       );
@@ -490,9 +521,10 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
         const targetShared = ecnKmaxBytes - guaranteedBytes;
         if (targetShared > 0) {
           const nCross = effectivePoolForXoff / targetShared - 1 / alpha;
-          if (nCross > 0 && nCross <= portsPerPipe * 2) {
-            ecnCrossoverPorts = Math.max(1, Math.floor(nCross));
-          }
+          // Compare the cell-rounded values, including equality at the boundary.
+          const first = Math.max(1, Math.ceil(nCross));
+          const crossing = calcDynamicXoffAtN(first) <= ecnKmaxBytes ? first : first + 1;
+          if (crossing <= competingPgsPerPipe) ecnCrossoverPorts = crossing;
         }
       }
 
@@ -510,7 +542,13 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
       );
       const sonicXonOffsetBytes = xonOffsetBytes;
       const sonicBcmSizeBytes = guaranteedBytes;
-      const sonicMlnxSizeBytes = sonicXonBytes + sonicXoffBytes;
+      // sonic-swss buffer_headroom_mellanox.lua rounds both watermarks to KiB.
+      const mlnxXon = Math.ceil(sonicXonBytes / 1024) * 1024;
+      const mlnxXoff = Math.ceil(sonicXoffBytes / 1024) * 1024;
+      const shp = config.headroomPoolMode === 'shared_shp' && silicon.supportsShp;
+      const sonicMlnxSizeBytes = shp ? mlnxXon : Math.ceil(
+        (mlnxXon + mlnxXoff + (group.lanes === 8 ? group.mtuBytes : 0)) / 1024,
+      ) * 1024;
 
       return {
         group,
@@ -538,6 +576,7 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
         voqSramPerPortBoundaryBytes,
         typicalConcurrency,
         portsPerPipe,
+        competingPgsPerPipe,
         effectivePoolForXoffBytes: effectivePoolForXoff,
         watchdogDetectMs,
         watchdogRestoreMs,
@@ -563,6 +602,26 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
   // Pass 3: Comprehensive Engineering Diagnostics
   const diagnostics: DiagnosticItem[] = [];
 
+  if (useS9825Map && !exactItms) diagnostics.push({
+    id: 'itm-map-unknown', severity: 'warning', category: 'budget',
+    title: 'S9825 端口与 ITM 分布待核对', detail: '未完整识别 1–64 口，当前按平均分布估算。',
+    fix: '在导出页填写每组实际的 H3C 端口。1–32 和 33–64 分属不同 ITM。',
+  });
+  if (exactItms && itms.some(itm => itm.remaining <= 0)) diagnostics.push({
+    id: 'itm-overflow', severity: 'error', category: 'budget', title: '单个 ITM 缓存已耗尽',
+    detail: '该 ITM 的保底与 Headroom 超过本地可用容量。', fix: '调整端口分布或降低单池占用。',
+  });
+  if (config.deviceId === 'bcm_jericho3' && peakTotalSpeedGbps > 14400) diagnostics.push({
+    id: 'jericho3-port-capacity', severity: 'error', category: 'topology',
+    title: '超出 BCM88890 单芯片网络侧带宽', detail: '选定端口速率合计 ' + peakTotalSpeedGbps + ' Gb/s，上限为 14400 Gb/s。',
+    fix: '按单芯片的实际网络侧端口组合重新规划。',
+  });
+  if (config.roceDscp === config.cnpDscp || ![config.roceDscp, config.cnpDscp].every(n => Number.isInteger(n) && n >= 0 && n <= 63)
+      || !config.losslessPriorities.length || ![...config.losslessPriorities, config.cnpPriority].every(n => Number.isInteger(n) && n >= 0 && n <= 7)) {
+    diagnostics.push({ id: 'classification-invalid', severity: 'error', category: 'topology',
+      title: 'DSCP 或优先级无法用于当前分类', detail: '数据与 CNP 需要不同的 DSCP（0–63），优先级范围为 0–7。',
+      fix: '分别指定有效的 DSCP 和优先级。' });
+  }
   if (config.losslessPriorities.includes(config.cnpPriority)) {
     diagnostics.push({
       id: 'cnp-pfc-conflict',
@@ -601,7 +660,7 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
         severity: 'warning',
         category: 'voq',
         title: `VOQ 片上 SRAM (OCB) 压力较高（${(voqBudget.sramEcnHeadroomPressureRatio * 100).toFixed(0)}%）`,
-        detail: `Headroom 与保底缓存接近片上 SRAM 目标线，常规微突发可能更频繁落盘到 HBM/DRAM（虽不丢包，但会增加微秒级尾时延抖动）。`,
+        detail: `Headroom 与保底缓存接近片上 SRAM 目标线，常规微突发可能更频繁落盘到 HBM/DRAM，实际丢包与时延取决于线卡的缓存分配。`,
         fix: `确认长距接口 Headroom 允许借用 HBM 兜底，并将 ECN Kmin/Kmax 严格保持在片上 SRAM 微秒级水线内。`,
       });
     } else {
@@ -609,8 +668,8 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
         id: 'voq-sram-healthy',
         severity: 'info',
         category: 'voq',
-        title: `VOQ 双层缓冲健康（HBM 峰值吸收可达 ${voqBudget.maxBurstAbsorptionMsAtPeakRate.toFixed(1)} ms）`,
-        detail: `已将 ECN 锚定在片上 SRAM (OCB) 低时延区内，同时保留 ${(voqBudget.totalHbmBytes / 1073741824).toFixed(1)} GB HBM 作为极端突发与长距防丢包兜底。`,
+        title: `VOQ 双层缓冲估算（HBM 理论吸收时间  ${voqBudget.maxBurstAbsorptionMsAtPeakRate.toFixed(1)} ms）`,
+        detail: `已将 ECN 锚定在片上 SRAM (OCB) 低时延区内，同时保留 ${(voqBudget.totalHbmBytes / 1073741824).toFixed(1)} GB HBM 作为片外容量假设。请核实目标线卡允许哪些队列使用片外缓冲。`,
         fix: `上机核对 VOQ 的 SRAM→DRAM 溢出阈值与 ECN 标记阈值，避免按总内存百分比误配造成 Bufferbloat。`,
       });
     }
@@ -654,6 +713,24 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
 
   for (const res of portGroupResults) {
     const g = res.group;
+    const assigned = g.losslessPriorities;
+    if (assigned && (new Set(assigned).size !== g.losslessQueues || assigned.length !== g.losslessQueues
+      || assigned.some(p => !config.losslessPriorities.includes(p)))) diagnostics.push({
+      id: 'group-priorities-' + g.id, severity: 'error', category: 'topology', portGroupId: g.id,
+      title: g.name + ' 的导入优先级与规划不一致', detail: '端口组需要 ' + assigned.join('/') + '，全局选择为 ' + config.losslessPriorities.join('/') + '。',
+      fix: '核对全局优先级，或重新选择该端口组的无损队列数。',
+    });
+    if (g.losslessQueues > new Set(config.losslessPriorities).size) diagnostics.push({
+      id: 'priority-count-' + g.id, severity: 'error', category: 'topology', portGroupId: g.id,
+      title: g.name + ' 的无损队列数超过已选优先级数', detail: '缓存预算和端口 PFC 掩码必须覆盖相同的队列。',
+      fix: '在底层微调中增加无损优先级，或减少端口组的队列数。',
+    });
+    const xoffLimit = Math.floor((res.guaranteedBytes + res.effectivePoolForXoffBytes) / silicon.cellSizeBytes) * silicon.cellSizeBytes;
+    if (config.xoffMode === 'static' && res.xoffTypicalBytes > xoffLimit) diagnostics.push({
+      id: 'static-xoff-capacity-' + g.id, severity: 'error', category: 'watermark', portGroupId: g.id,
+      title: g.name + ' 的静态 XOFF 超过可用缓冲', detail: '门限 ' + res.xoffTypicalBytes + ' B，本池可用上限 ' + xoffLimit + ' B。',
+      fix: '降低静态 XOFF，或校准设备池容量后重新计算。',
+    });
     if (res.xoffTypicalBytes < res.xonResumeFloorBytes + res.minHysteresisBytes) {
       diagnostics.push({
         id: `xon-infeasible-${g.id}`,
@@ -671,8 +748,8 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
         id: `ecn-above-xoff-${g.id}`,
         severity: 'error',
         category: 'ecn',
-        title: `[${g.name}] ECN Kmax 击穿有效 XOFF（PFC 先于 ECN 触发）`,
-        detail: `ECN Kmax (${Math.round(res.ecnKmaxBytes / 1024)} KB) ≥ 典型并发有效 XOFF (${Math.round(res.xoffTypicalBytes / 1024)} KB)，DCQCN 无法抢先降速。`,
+        title: `[${g.name}] ECN Kmax 击穿有效 XOFF（入口／出口门限需复核）`,
+        detail: `ECN Kmax (${Math.round(res.ecnKmaxBytes / 1024)} KB) ≥ 典型并发有效 XOFF (${Math.round(res.xoffTypicalBytes / 1024)} KB)。请结合进出端口流量分布核对触发顺序。`,
         fix: `降低 ECN Kmax 或释放更多 Shared Pool / 适度调高动态 Alpha。`,
         portGroupId: g.id,
       });
@@ -682,19 +759,19 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
         severity: 'warning',
         category: 'ecn',
         title: `[${g.name}] 仅 ${res.ecnCrossoverPorts} 口并发拥塞时，动态 XOFF 即会跌穿 ECN Kmax`,
-        detail: `多口 Incast 时共享池动态收缩较快，并发超过 ${res.ecnCrossoverPorts} 口后将跳过 ECN 直接触发 PFC。`,
+        detail: `多口 Incast 时共享池动态收缩较快，并发超过 ${res.ecnCrossoverPorts} 口时需核对入口 PG 与出口队列的实际占用。`,
         fix: `可切到「低时延」ECN 档位压低 Kmax，或通过 SHP 释放更多剩余共享池。`,
         portGroupId: g.id,
       });
     }
 
-    if (res.brakeDistanceBytes < res.singlePortRttBurstBytes) {
+    if (res.brakeDistanceBytes < res.incastRttBurstBytes) {
       diagnostics.push({
         id: `brake-short-${g.id}`,
         severity: 'warning',
         category: 'ecn',
         title: `[${g.name}] ECN 到 XOFF 刹车距离短于 1×Fabric RTT`,
-        detail: `从 Kmin 到典型 XOFF 仅有 ${Math.round(res.brakeDistanceBytes / 1024)} KB 缓冲，小于 1 个 Fabric RTT (${config.fabricRttUs} μs) 的单口注入量 (${Math.round(res.singlePortRttBurstBytes / 1024)} KB)。`,
+        detail: `从 Kmin 到典型 XOFF 仅有 ${Math.round(res.brakeDistanceBytes / 1024)} KB 缓冲，小于 1 个 Fabric RTT (${config.fabricRttUs} μs) 内 ${config.incastFanIn}:1 同速满发的出口净积压 (${Math.round(res.incastRttBurstBytes / 1024)} KiB)。入口 PG 与出口队列分别计量，此项用于筛查反馈余量。`,
         fix: `将 ECN Kmin 下调以提前发 CNP，或增大可用 XOFF 空间（若为高扇入 ${config.incastFanIn}:1 Incast，建议同步调高 Pmax）。`,
         portGroupId: g.id,
       });
@@ -732,7 +809,7 @@ export function calculateRocePlan(config: PlannerConfig): CalculationResult {
       id: 'all-healthy',
       severity: 'pass',
       category: 'watermark',
-      title: '全链路水线、ECN 刹车距离与整机 Buffer 预算校验通过',
+      title: '当前流量假设下的缓冲预算与水线检查通过',
       detail: `所有端口组均满足 0 < ECN Kmin < Kmax < XOFF 与 XON 防空泡/防振荡双侧约束，整机剩余共享缓存占比 ${(sharedPoolRatio * 100).toFixed(1)}%。`,
       fix: '建议上机配置后结合对应厂商的核验命令确认芯片实测可用缓存与 Cell 大小。',
     });

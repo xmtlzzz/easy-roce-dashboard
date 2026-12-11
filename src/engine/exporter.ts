@@ -51,7 +51,7 @@ export function exportMarkdownReport(
     `- **业务场景档位**：${TRAFFIC_PROFILES[config.trafficProfile].label}`,
     `- **XOFF 模式**：${config.xoffMode === 'dynamic' ? `动态 Alpha (α = ${result.alphaLabel}, dynamic_th = ${config.dynamicTh}, 华为参考 dynamic ${result.huaweiDynamicIndex})` : '静态门限'}`,
     `- **Headroom 池策略**：${config.headroomPoolMode === 'shared_shp' ? `共享池 SHP（超分比 ${result.budget.effectiveOversubscription.toFixed(1)}:1）` : '每端口独占 Headroom'}`,
-    `- **端网协同队列**：RoCE 数据 DSCP=${config.roceDscp} → Priority ${config.losslessPriorities.join('/')}（开启 PFC）；CNP DSCP=${config.cnpDscp} → Priority ${config.cnpPriority}（严禁 PFC）`,
+    `- **端网协同队列**：RoCE 数据 DSCP=${config.roceDscp} → Priority ${Math.min(...config.losslessPriorities)}（开启 PFC）；CNP DSCP=${config.cnpDscp} → Priority ${config.cnpPriority}（严禁 PFC）`,
     ``,
     `## 一、整机 Buffer 预算总账`,
     ``,
@@ -88,8 +88,11 @@ export function exportMarkdownReport(
     `## 四、${VENDOR_LABELS[vendor]} 参考配置`,
     ``,
     `\`\`\`${cli.language === 'json' ? 'json' : 'text'}`,
-    cli.configText,
+    cli.configText || cli.problems.join('\n'),
     `\`\`\``,
+    ``,
+    cli.dialectWarning,
+    `[参考文档 · ${cli.verificationSource}](${cli.referenceUrl})`,
     ``,
     `### 上机核验命令`,
     ``,
@@ -165,9 +168,9 @@ export function exportCsvTable(config: PlannerConfig, result: CalculationResult)
       r.ecnPmaxPercent,
       r.watchdogDetectMs,
       r.watchdogRestoreMs,
-      r.dialects.huaweiDynamicIndex,
+      config.xoffMode === 'dynamic' ? r.dialects.huaweiDynamicIndex : '',
       r.dialects.sonicXoffBytes,
-      config.dynamicTh,
+      config.xoffMode === 'dynamic' ? config.dynamicTh : '',
     ]
       .map((cell) => `"${String(cell).replace(/"/g, '""')}"`)
       .join(',');

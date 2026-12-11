@@ -275,7 +275,7 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
           <div className="flex items-baseline justify-between gap-2 mb-1">
             <h3 className="text-[13px] font-semibold text-[var(--ink-primary)]">
               {xoffMode === 'dynamic'
-                ? `动态 Alpha (α = ${alphaLabel}) 多口并发衰减曲线`
+                ? `动态 Alpha (α = ${alphaLabel}) 多 PG 并发衰减曲线`
                 : '静态 XOFF vs ECN / XON 水线校核'}
             </h3>
             <span className="font-mono-num text-[11.5px] text-[var(--ink-muted)]">
@@ -293,7 +293,7 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
               viewBox="0 0 430 196"
               className="w-full h-auto block select-none"
               role="img"
-              aria-label="动态 Alpha 有效 XOFF 随并发拥塞端口数衰减曲线（支持鼠标扫描联动）"
+              aria-label="动态 Alpha 有效 XOFF 随并发拥塞 PG 数衰减曲线（支持鼠标扫描联动）"
             >
               {/* Horizontal Y gridlines */}
               {[0, 0.25, 0.5, 0.75, 1].map((f) => {
@@ -449,7 +449,7 @@ export const TelemetryCharts: React.FC<TelemetryChartsProps> = ({
                 fontSize="9.5"
                 fontFamily="var(--font-sans)"
               >
-                单 MMU 池内同时拥塞无损端口数 N（滑动鼠标实时联动探针）
+                单 MMU 池内同时拥塞无损 PG 数 N（滑动鼠标实时联动探针）
               </text>
             </svg>
           </div>

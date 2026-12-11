@@ -90,20 +90,20 @@ describe('RoCEv2 Calibrated Physics & Dual-Architecture Calculator', () => {
 });
 
 describe('Multi-Vendor CLI Generator & URL Share Roundtrip', () => {
-  it('enforces SONiC Mellanox size == xon + xoff and maps xoff to Headroom', () => {
+  it.each(['shared_shp', 'dedicated'] as const)('rounds Mellanox reservations for %s', mode => {
     const cfg = createDefaultConfig('nvidia_spectrum3');
+    cfg.headroomPoolMode = mode;
     const res = calculateRocePlan(cfg);
-    const sonic = generateVendorCli('sonic_mlnx', cfg, res);
-    const parsed = JSON.parse(sonic.configText);
-
-    const firstKey = Object.keys(parsed.BUFFER_PROFILE)[0];
-    const prof = parsed.BUFFER_PROFILE[firstKey];
-    const xon = Number(prof.xon);
-    const xoff = Number(prof.xoff);
-    const size = Number(prof.size);
-
-    expect(xoff).toBe(res.portGroupResults[0].headroom.totalHeadroomBytes);
-    expect(size).toBe(xon + xoff);
+    const json = JSON.parse(generateVendorCli('sonic_mlnx', cfg, res).configText);
+    for (const [i, port] of ['Ethernet0', 'Ethernet128'].entries()) {
+      const profile = json.BUFFER_PROFILE[json.BUFFER_PG[port + '|3'].profile];
+      const pg = res.portGroupResults[i];
+      const aligned = (bytes: number) => Math.ceil(bytes / 1024) * 1024;
+      expect(+profile.xoff).toBe(aligned(pg.headroom.totalHeadroomBytes));
+      const overhead = pg.group.lanes === 8 ? pg.group.mtuBytes : 0;
+      expect(+profile.size).toBe(mode === 'shared_shp' ? +profile.xon : aligned(+profile.xon + +profile.xoff + overhead));
+    }
+    expect(+json.BUFFER_POOL.ingress_lossless_pool.xoff > 0).toBe(mode === 'shared_shp');
   });
 
   it('generates calibrated Huawei V300R025 CLI syntax cleanly without management IPs', () => {
